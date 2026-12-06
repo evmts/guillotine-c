@@ -3,15 +3,6 @@ project(guillotine C)
 set(CMAKE_C_STANDARD 11)
 add_compile_options(-Wall -Wextra -Wno-deprecated-declarations -march=native -flto=thin)
 add_link_options(-fuse-ld=lld-19 -flto=thin)
-# LLVM 19 stops tail-duplicating an indirect branch that has more than 16
-# predecessors or successors, which folds every handler's dispatch into one
-# shared jump. Raise both limits so each handler keeps its own indirect branch.
-# ThinLTO generates code at link time, so the linker needs the same options.
-set(THREADED -tail-dup-pred-size=4096 -tail-dup-succ-size=4096)
-foreach(flag ${THREADED})
-  add_compile_options("SHELL:-mllvm ${flag}")
-  add_link_options("LINKER:-mllvm,${flag}")
-endforeach()
 include_directories(src /opt/evm-deps/include)
 link_directories(/opt/evm-deps/lib)
 add_library(evm src/core.c src/vm.c src/pre.c src/trie.c)

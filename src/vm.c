@@ -9,11 +9,12 @@
 // one or four raw words. Every block starts with a BEGIN item that checks the
 // stack and charges the static gas of the whole block.
 //
-// A schedule fills in one region at a time. The map holds, for each JUMPDEST,
-// either the item index of its compiled block or a count of visits so far.
-// A target becomes hot on its third visit, and the region from there to the
-// next unconditional exit is compiled. Cold targets keep running in Tier 0,
-// so code that runs once is never compiled.
+// A schedule fills in one region at a time. The map holds, for each region
+// entry (offset zero, a JUMPDEST, or the fall-through of a region that hit its
+// size cap), either the item index of its compiled block or a count of visits
+// so far. An entry becomes hot on its third visit, and the region from there
+// to the next unconditional exit or the size cap is compiled. Cold entries
+// keep running in Tier 0, so code that runs once is never compiled.
 typedef union {
   struct {
     uint16_t h, a;
@@ -25,7 +26,7 @@ _Static_assert(sizeof(DispatchItem) == 8, "dispatch layout");
 struct Schedule {
   DispatchItem *items, *end;
   uint32_t *map;
-  uint32_t count, entry;
+  uint32_t count;
 };
 static inline U sdivide(U a, U b, bool rem) {
   bool neg = (I)a < 0, flip = (I)b < 0;
@@ -73,6 +74,7 @@ enum {
   H_DUP2_MSTORE,
   H_PUSH_MLOAD,
   H_PUSH_MSTORE,
+  H_FALL,
 #define X(N, O, E) H_IMM_##N, H_DUP_##N, H_SWAP_##N, H_RIMM_##N,
   BINOPS(X)
 #undef X
@@ -87,6 +89,9 @@ static const uint16_t fused[256] = {
 // and with it per-target visit counts, once its heat reaches one unit per 512
 // bytes. Below that, clearing the map would cost more than it saves.
 enum { CALL_HEAT = 2, HEAT_SHIFT = 9, MAX_SCHEDULED = 49152 };
+// A region stops at the first conditional jump this many bytes past its
+// entry, so a hot loop header does not drag a long cold tail into the schedule.
+enum { REGION_BYTES = 128 };
 // Map values from SEEN up count visits downward from UNSEEN. COLD and BAD are
 // answers from visit(), never stored.
 #define UNSEEN UINT32_MAX
@@ -342,13 +347,13 @@ Schedule *compile_code(Arena *ar, Bytes code, int fork) {
   s->map = alloc(ar, (n + 1) * 4);
   memset(s->map, 255, (n + 1) * 4);
   s->count = 0;
-  s->entry = UNSEEN;
   return s;
 }
 // Compile from `start`, which must begin an instruction, to the next
-// unconditional exit or already compiled JUMPDEST. Returns the index of the
-// region's first item. Every instruction is compiled at most once, so a
-// schedule holds at most two items per code byte plus one per region.
+// unconditional exit, already compiled JUMPDEST, or conditional jump past the
+// size cap. Returns the index of the region's first item. Every instruction is
+// compiled at most once, so a schedule holds at most two items per code byte
+// plus one per region.
 static __attribute__((noinline)) uint32_t region(Schedule *s, Bytes code,
                                                  int fork, size_t start) {
   pthread_once(&tables, init_tables);
@@ -387,8 +392,18 @@ static __attribute__((noinline)) uint32_t region(Schedule *s, Bytes code,
     gas += q->cost;                                                            \
   } while (0)
 #define EMIT(H, A, V) (*out++ = (DispatchItem){.h = (H), .a = (A), .b = (V)})
-// Static targets stay code offsets. Offset n never maps to an item.
-#define DEST(x) ((x) < n ? (uint32_t)(x) : (uint32_t)n)
+// Static targets stay code offsets. Offset n never maps to an item, and a
+// target that is not a 0x5b byte is replaced by it.
+#define DEST(x) ((x) < n && c[(size_t)(x)] == 0x5b ? (uint32_t)(x) : (uint32_t)n)
+// After a conditional jump: end the region once it is long enough.
+#define CAP()                                                                  \
+  do {                                                                         \
+    CLOSE();                                                                   \
+    if (pc - start >= REGION_BYTES && pc < n) {                                \
+      EMIT(H_FALL, 0, (uint32_t)pc);                                           \
+      goto done;                                                               \
+    }                                                                          \
+  } while (0)
 #define FUSABLE(x) (fused[x] && tab[x].need != INVALID)
   while (pc < n) {
     B op = c[pc];
@@ -428,7 +443,7 @@ static __attribute__((noinline)) uint32_t region(Schedule *s, Bytes code,
       } else if (nb == 0x57) {
         USE(nb);
         EMIT(H_JUMPI_S, 0, DEST(imm));
-        CLOSE();
+        CAP();
       } else if (imm <= UINT32_MAX && FUSABLE(nb)) {
         USE(nb);
         EMIT(fused[nb], 0, (uint32_t)imm);
@@ -469,8 +484,8 @@ static __attribute__((noinline)) uint32_t region(Schedule *s, Bytes code,
            : op == 0x11 ? H_GT_JUMPI
                         : H_EQ_JUMPI,
            0, DEST(dest));
-      CLOSE();
       pc += len + 3;
+      CAP();
     } else if (op >= 0x80 && op <= 0x9f) {
       bool dup = op < 0x90;
       USE(op);
@@ -499,7 +514,9 @@ static __attribute__((noinline)) uint32_t region(Schedule *s, Bytes code,
       pc++;
       if (op == 0x00 || op == 0x56 || op == 0xf3 || op == 0xfd || op == 0xff)
         goto done;
-      if (ends_block(op))
+      if (op == 0x57)
+        CAP();
+      else if (ends_block(op))
         CLOSE();
     }
   }
@@ -510,7 +527,10 @@ done:
   if (out > s->end)
     abort();
   s->count = (uint32_t)(out - s->items);
+  if (c[start] != 0x5b)
+    s->map[start] = first;
   return first;
+#undef CAP
 #undef OPEN
 #undef CLOSE
 #undef USE
@@ -685,15 +705,14 @@ static bool jumpdest(Bytes code, size_t t) {
     at += c[at] >= 0x60 && c[at] <= 0x7f ? c[at] - 0x5e : 1;
   return at == t;
 }
-// Record a jump to code offset t. Returns the item index of its block once
-// the target is hot, COLD while it should keep running in Tier 0, or BAD when
-// t is not a JUMPDEST.
+// Record an arrival at code offset t. Returns the item index of its block
+// once the entry is hot, COLD while it should keep running in Tier 0, or BAD
+// when a jump lands on a 0x5b byte inside PUSH data. `known` marks offsets
+// reached by falling through, which start an instruction by construction.
 static __attribute__((noinline)) uint32_t visit(Schedule *s, Bytes code,
-                                                int fork, size_t t) {
-  if (t >= code.n)
-    return BAD;
+                                                int fork, size_t t, bool known) {
   uint32_t v = s->map[t];
-  if (v == UNSEEN && (code.p[t] != 0x5b || !jumpdest(code, t)))
+  if (v == UNSEEN && !known && !jumpdest(code, t))
     return BAD;
   if (UNSEEN - v + 1 >= HOT)
     return region(s, code, fork, t);
@@ -888,14 +907,17 @@ static __attribute__((noinline)) void adopt(Ctx *c) {
 H(fail) { c->r = (Result){0}; }
 H(op_stop) { c->r = (Result){1, gas, {0}}; }
 H(t0_next);
-// Jump to code offset t: into its compiled block when it has one, otherwise
-// into Tier 0.
-#define LAND(t)                                                                \
+// Continue at code offset t: in its compiled block when it has one, otherwise
+// in Tier 0. A jump passes known = false and must have checked that t is a
+// 0x5b byte inside the code.
+#define LAND(t, known)                                                         \
   do {                                                                         \
     size_t t_ = (t);                                                           \
     uint32_t i_ = c->map[t_];                                                  \
     if (__builtin_expect(i_ >= SEEN, 0)) {                                     \
-      i_ = visit(c->sched, c->code, c->h, t_);                                 \
+      if (t_ >= c->code.n)                                                     \
+        FAIL;                                                                  \
+      i_ = visit(c->sched, c->code, c->h, t_, known);                          \
       if (i_ == BAD)                                                           \
         FAIL;                                                                  \
       if (i_ == COLD) {                                                        \
@@ -913,10 +935,10 @@ H(t0_next);
     if ((d) >= c->code.n)                                                      \
       FAIL;                                                                    \
     size_t to_ = (size_t)(d);                                                  \
-    if (c->sched)                                                              \
-      LAND(to_);                                                               \
     if (c->code.p[to_] != 0x5b)                                                \
       FAIL;                                                                    \
+    if (c->sched)                                                              \
+      LAND(to_, false);                                                        \
     if (c->proven[to_ & 15] != to_ + 1) {                                      \
       if (!jumpdest(c->code, to_))                                             \
         FAIL;                                                                  \
@@ -924,7 +946,7 @@ H(t0_next);
     }                                                                          \
     if (++*c->heat >= c->threshold && c->code.n <= MAX_SCHEDULED) {            \
       adopt(c);                                                                \
-      LAND(to_);                                                               \
+      LAND(to_, false);                                                        \
     }                                                                          \
     c->pc = to_;                                                               \
     TAIL(t0_next);                                                             \
@@ -1084,9 +1106,9 @@ H(mask160) {
 H(op_jump) {
   U dest = TOP;
   DROP(1);
-  if (dest >= c->code.n)
+  if (dest >= c->code.n || c->code.p[(size_t)dest] != 0x5b)
     FAIL;
-  LAND((size_t)dest);
+  LAND((size_t)dest, false);
 }
 H(op_jumpi) {
   U dest = TOP;
@@ -1094,45 +1116,46 @@ H(op_jumpi) {
   DROP(2);
   if (!take)
     NEXT;
-  if (dest >= c->code.n)
+  if (dest >= c->code.n || c->code.p[(size_t)dest] != 0x5b)
     FAIL;
-  LAND((size_t)dest);
+  LAND((size_t)dest, false);
 }
-H(jump_s) { LAND(ip->b); }
+H(jump_s) { LAND(ip->b, false); }
+H(fall) { LAND(ip->b, true); }
 H(jumpi_s) {
   bool take = (t0 | t1 | t2 | t3) != 0;
   DROP(1);
   if (!take)
     NEXT;
-  LAND(ip->b);
+  LAND(ip->b, false);
 }
 H(iszero_jumpi) {
   bool take = (t0 | t1 | t2 | t3) == 0;
   DROP(1);
   if (!take)
     NEXT;
-  LAND(ip->b);
+  LAND(ip->b, false);
 }
 H(lt_jumpi) {
   bool take = TOP < sp[-1];
   DROP(2);
   if (!take)
     NEXT;
-  LAND(ip->b);
+  LAND(ip->b, false);
 }
 H(gt_jumpi) {
   bool take = TOP > sp[-1];
   DROP(2);
   if (!take)
     NEXT;
-  LAND(ip->b);
+  LAND(ip->b, false);
 }
 H(eq_jumpi) {
   bool take = TOP == sp[-1];
   DROP(2);
   if (!take)
     NEXT;
-  LAND(ip->b);
+  LAND(ip->b, false);
 }
 H(op_addmod) {
   U r = modular(TOP, sp[-1], sp[-2], false);
@@ -1616,6 +1639,7 @@ static Handler *const T[H_COUNT] = {
     [H_DUP2_MSTORE] = dup2_mstore,
     [H_PUSH_MLOAD] = push_mload,
     [H_PUSH_MSTORE] = push_mstore,
+    [H_FALL] = fall,
 };
 #pragma clang diagnostic pop
 // Run one frame. Cold code starts in Tier 0. Code with a schedule starts in
@@ -1663,13 +1687,11 @@ Result execute(World *w, Frame f) {
   Handler *start = t0_next;
   const DispatchItem *ip = c->tmp;
   if (c->sched) {
-    // Offset zero counts calls the way the map counts jumps.
-    uint32_t i = c->sched->entry;
-    if (i >= SEEN && UNSEEN - i + 1 < HOT)
-      c->sched->entry = i - 1;
-    else {
-      if (i >= SEEN)
-        i = c->sched->entry = region(c->sched, c->code, c->h, 0);
+    // Offset zero counts calls the way other entries count jumps.
+    uint32_t i = c->map[0];
+    if (i >= SEEN)
+      i = visit(c->sched, c->code, c->h, 0, true);
+    if (i != COLD) {
       ip = c->items + i;
       start = T[ip->h];
     }

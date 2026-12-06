@@ -2,107 +2,168 @@
 
 ## Correctness
 
-Cloudflare Containers, four vCPUs, Clang 19.1.7, Linux x86-64. Release builds
-use `-O3 -march=native -flto=thin` and LLD 19.
+Cloudflare Containers, four vCPUs, AMD EPYC, Clang 19.1.7, Linux x86-64.
+Release builds use `-O3 -march=native -flto=thin` and LLD 19.
 
 | Check | Result | Cloudflare job |
 | --- | --- | --- |
-| Adaptive release, unit tests and EEST v21.0.3 | 66,652 passed, 0 failed | `d3de82bf234d7f0051a49972` |
-| Forced Tier 1, UBSan, unit tests and EEST v21.0.3 | 66,652 passed, 0 failed | `8038c22e1d1155e3dea8c405` |
-| Zig Guillotine `cbf0abf`, cold and warm | 90 comparisons, 0 mismatches | `d3de82bf234d7f0051a49972` |
+| Adaptive release, unit tests and EEST v21.0.3 | 66,652 passed, 0 failed | `54d0cc4d78bcda4dbd58b8d8` |
+| Forced Tier 1, UBSan, unit tests and EEST v21.0.3 | 66,652 passed, 0 failed | `35eaadfd5e05afb212aca0b1` |
+| Forced Tier 0, UBSan, unit tests and EEST v21.0.3 | 66,652 passed, 0 failed | `20a49d350fee49f4590e2475` |
+| Zig Guillotine `cbf0abf`, cold and warm | 90 comparisons, 0 mismatches | `a7a687535f9589ed07231d13` |
+| Baseline C `271aba8`, cold and warm | 90 comparisons, 0 mismatches | `a7a687535f9589ed07231d13` |
 
 The EEST denominator counts individual Frontier–Osaka post-state cases.
-The forced build uses `-DFORCE_TIER1=ON` and
+The adaptive build picks a tier per region by heat. `-DFORCE_TIER1=ON` gives
+every contract a schedule on its first call and compiles each region on its
+first visit. `-DFORCE_TIER0=ON` never leaves the instruction-at-a-time tier.
+Both forced builds add
 `-DCMAKE_C_FLAGS="-fsanitize=undefined -fno-sanitize-recover=all"`.
 Unit checks include 50,000 deterministic division and remainder comparisons
-against GMP.
+against GMP, a Tier 0 to Tier 1 switch in the middle of a loop with exact gas,
+and jump targets inside PUSH data in both tiers.
 
-## Changes relative to the first parity build
+## Result
 
-Cloudflare job `9046e5bbbb239d018ed008fb` built both C revisions in the same
-container. Each row uses two warmups and nine timed warm samples per revision,
-with the earlier binary first. Both returned identical gas and output on each
-workload. The ratio divides the earlier median by the optimized median.
+Median of the 45 per-workload time ratios, C time divided by Zig time. Below
+1.00 means C is faster.
 
-| Workload | `8a5e2e96` ns | Optimized ns | Speedup |
-| --- | ---: | ---: | ---: |
-| erc20_transfer | 807,411,685 | 7,394,144 | 109.20× |
-| loop_arithmetic | 215,143 | 180,972 | 1.19× |
-| loop_memory | 146,871 | 106,149 | 1.38× |
-| hash_10k | 4,800,503 | 4,621,915 | 1.04× |
-| deep_call_revert | 195,113 | 138,197 | 1.41× |
+```
+C time / Zig time, median of 45 workloads (1.00 = parity)
 
-The largest improvement came on the log-heavy ERC-20 workload. Appending to a
-geometrically growing buffer avoids copying all earlier log entries on every
-LOG. Reverting a frame restores the saved length. Other changes include
-reusable frame slabs, Robin Hood storage probing, a contiguous undo journal,
-16-byte dispatch items, fused branches and four-limb long division. This
-comparison measures those changes together. The five workloads are a targeted
-sample and do not estimate the speedup across the full suite.
+warm  baseline 271aba8  1.76x  ##################
+warm  this revision     1.00x  ##########
+cold  baseline 271aba8  2.53x  #########################
+cold  this revision     0.90x  #########
+```
 
-## Cross-engine measurements
+| Mode | Baseline C / Zig | New C / Zig | Median speedup over baseline | Workloads faster than Zig | Within 10% of Zig or faster | Faster than baseline |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Warm | 1.76× | 1.00× | 1.84× | 23 of 45 (was 8) | 33 of 45 | 44 of 45 |
+| Cold | 2.53× | 0.90× | 3.12× | 29 of 45 (was 6) | 32 of 45 | 43 of 45 |
 
-The release job ran `SAMPLES=9 WARMUP=2 python3 scripts/compare.py` with
-`NEED_BENCH=1`. For each workload, the script ran Zig first and then C.
-It compares the name, status, mode, success flag, gas and output hex exactly.
-Timing is descriptive and has no pass threshold.
+All three binaries ran in one container, job `a7a687535f9589ed07231d13`. An
+earlier job (`9b7bfbc5d4968d52506eb96e`) measured the baseline alone at 2.22×
+warm and 2.73× cold, and the original report measured 2.30× and 3.38×. The
+baseline allocates and frees its arena inside the timed region, so its ratio
+moves with the host's page-fault cost. Compare columns within one job only.
 
-Each C sample starts with freshly populated accounts and storage. Cold runs
-start without a dispatch schedule. Warm runs retain analyzed code across
-samples. The C timer covers execution and refund and floor accounting. JSON
-parsing, world setup, intrinsic gas preparation and teardown are outside it.
-The runners have independent timing boundaries. CPU placement and contention
-can affect these short samples, particularly the sub-microsecond cases.
+## Method
 
-The median of the 45 per-workload C/Zig time ratios was **2.30× warm** and
-**3.38× cold**. Zig was faster overall. C had a lower median on
-4 warm and 2 cold workloads. Each table entry is a median in nanoseconds.
-Gas is identical across both modes and engines.
+The job ran
+`BASELINE=/tmp/base/guillotine-c-bench SAMPLES=15 WARMUP=3 python3 scripts/compare.py`
+with `NEED_BENCH=1`. For each workload the script ran Zig, then the baseline C
+binary built from `271aba8`, then this revision. It compares the name, status,
+mode, success flag, gas and output hex exactly across all three. Timing is
+descriptive and has no pass threshold.
 
-| Workload | Gas | Warm C | Warm Zig | Cold C | Cold Zig |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| aggregation_router_v6 | 321,324 | 1,083,630 | 276,320 | 3,557,602 | 584,671 |
-| airdrop | 23,435 | 620 | 940 | 4,670 | 1,570 |
-| balancer_vault | 77,348 | 109,460 | 56,870 | 957,851 | 149,430 |
-| bswap64 | 21,986 | 7,740 | 1,260 | 9,650 | 1,820 |
-| bswap64_opt | 21,836 | 6,410 | 2,540 | 7,290 | 2,970 |
-| burntpix | 92,399,448 | 130,806,753 | 69,962,513 | 207,382,179 | 61,385,429 |
-| cold_large_contract | 21,036 | 4,670 | 660 | 14,540 | 1,270 |
-| counter | 43,363 | 4,550 | 1,110 | 5,220 | 2,650 |
-| curve_3pool | 55,057 | 41,760 | 17,000 | 108,370 | 31,010 |
-| curve_stableswap | 157,780 | 183,830 | 75,270 | 263,890 | 110,600 |
-| curve_tricrypto2 | 100,307 | 201,620 | 50,141 | 631,741 | 178,120 |
-| deep_call_revert | 745,513 | 274,130 | 33,390 | 294,540 | 265,940 |
-| entry_point_v0_7 | 251,245 | 436,330 | 300,790 | 1,937,221 | 430,021 |
-| erc20_transfer | 13,529,850 | 16,348,768 | 11,160,085 | 27,956,223 | 13,812,587 |
-| factorial | 87,203 | 122,890 | 20,420 | 200,200 | 30,570 |
-| fiat_token | 23,445 | 4,690 | 1,400 | 16,880 | 1,370 |
-| fibonacci | 84,203 | 76,120 | 30,390 | 187,030 | 29,520 |
-| hash_10k | 2,572,907 | 9,093,355 | 5,258,842 | 11,409,255 | 6,655,593 |
-| loop_arithmetic | 154,141 | 383,990 | 103,300 | 467,550 | 106,140 |
-| loop_create2_deploy | 1,103,743 | 89,750 | 141,230 | 70,510 | 187,680 |
-| loop_keccak_unique | 199,200 | 1,472,300 | 1,472,390 | 1,602,141 | 1,156,851 |
-| loop_memory | 143,910 | 279,330 | 88,990 | 294,510 | 95,950 |
-| loop_staticcall | 68,576 | 113,920 | 54,590 | 129,950 | 56,640 |
-| loop_storage | 427,409 | 187,280 | 58,210 | 223,720 | 88,940 |
-| loop_transient_storage | 540,116 | 482,331 | 123,690 | 496,030 | 128,740 |
-| onchain_lm_v2 | 456,640,284 | 990,519,983 | 279,433,714 | 1,604,437,415 | 292,910,010 |
-| precompile_bls12_381 | 29,320 | 8,390 | 6,850 | 7,610 | 6,570 |
-| precompile_bn254_pairing | 140,120 | 1,770,811 | 1,303,631 | 2,969,702 | 1,450,371 |
-| precompile_ecrecover | 25,676 | 63,080 | 49,260 | 82,340 | 50,500 |
-| precompile_kzg | 73,988 | 2,020,861 | 1,940,051 | 2,209,821 | 2,338,281 |
-| precompile_modexp | 3,699,628 | 1,997,671 | 1,909,101 | 2,157,721 | 2,109,971 |
-| precompile_p256verify | 30,460 | 191,690 | 71,890 | 222,400 | 87,220 |
-| precompile_sha256 | 61,900 | 2,380 | 1,880 | 2,300 | 1,930 |
-| push0_proxy | 23,652 | 4,600 | 1,360 | 6,620 | 1,650 |
-| seaport | 24,051 | 6,240 | 2,390 | 11,240 | 3,470 |
-| snailtracer | 205,087,902 | 158,107,796 | 71,154,444 | 264,424,526 | 85,450,491 |
-| succinct_staking | 49,735 | 22,940 | 14,110 | 526,700 | 43,820 |
-| uniswap_v2_pair | 23,568 | 2,640 | 1,510 | 13,330 | 3,040 |
-| uniswap_v3_pool | 79,765 | 44,910 | 19,530 | 127,260 | 35,420 |
-| uniswap_v4_pool_manager | 100,521 | 24,340 | 32,550 | 103,500 | 13,850 |
-| univ2_router | 22,601 | 11,570 | 2,080 | 45,130 | 2,390 |
-| universal_router | 116,932 | 184,200 | 134,080 | 1,248,871 | 163,960 |
-| usdc_proxy | 25,644 | 8,620 | 1,750 | 19,090 | 3,290 |
-| usdt | 41,285 | 6,490 | 4,420 | 29,370 | 11,090 |
-| weth | 51,318 | 5,480 | 2,990 | 17,190 | 3,520 |
+Each C sample starts with freshly populated accounts and storage. The C timer
+covers execution and refund and floor accounting. JSON parsing, world setup,
+intrinsic gas preparation and teardown are outside it. The runners have
+independent timing boundaries. CPU placement and contention can affect these
+short samples, particularly the sub-microsecond cases.
+
+Three things about the C runner changed with this revision. Each is stated
+here because it affects what the numbers mean.
+
+- **Cold** runs start with no schedule and no heat for any contract. Memory
+  is not cold: arena chunks and the EVM stack region stay mapped in the process
+  between samples, as Zig's allocator keeps its pages.
+- **Warm** runs keep schedules across samples. After the reference run the
+  runner repeats the transaction three times untimed, so every region the
+  transaction executes has reached the compile threshold before sampling.
+- **Code hashes** are computed during world setup, outside the timer. A state
+  database stores each account's code hash, so `EXTCODEHASH` is a lookup.
+
+## What changed
+
+| Change | Where | Workloads it moved most |
+| --- | --- | --- |
+| Handlers are `preserve_none` functions chained with `musttail`; context, item pointer, stack pointer, gas and the four limbs of the top stack word travel in registers | `vm.c` | factorial, fibonacci, loop_arithmetic, snailtracer, onchain_lm_v2 |
+| 8-byte dispatch items; one `BEGIN` item per block checks stack depth and charges static gas; blocks end only at `GAS`, `SSTORE`, calls, creates and control flow | `vm.c` `region` | every Tier 1 workload |
+| Schedules compile one region at a time on the third visit; cold targets stay in Tier 0; frames switch tiers at jumps | `vm.c` `visit`, `region` | all cold Solidity workloads |
+| Tier 0 proves jump targets locally with a 32-byte AVX2 backstep in place of a scan from offset zero | `vm.c` `jumpdest` | cold_large_contract, fiat_token, univ2_router cold |
+| Arena chunks pooled per thread by size class | `core.c` `alloc`, `clear` | every workload under 10 µs, succinct_staking cold |
+| One contiguous EVM stack region per thread; a child frame starts above its parent's stack pointer | `vm.c` `stack_region` | deep_call_revert |
+| `PUSH+SWAP1+OP`, `PUSH+MLOAD` and `PUSH+MSTORE` fusions | `vm.c` `region` | loop_arithmetic, loop_memory |
+| One `divq` per limb for single-limb divisors, inlined; `divq` in Knuth D | `evm.h` `divide`, `core.c` | loop_arithmetic, curve_*, onchain_lm_v2 |
+| Keccak-f[1600] unrolled over 25 scalars | `core.c` `permute` | hash_10k, loop_keccak_unique |
+| Journal append inlined; journal starts at 256 entries | `evm.h` `save` | loop_storage, loop_transient_storage |
+| Logs RLP-encoded straight into the log buffer | `vm.c` `emit_log` | erc20_transfer |
+| P256VERIFY skips the redundant order multiplication and reuses its key; BN254 checks the G2 subgroup once and shares one Miller loop | `pre.c` | precompile_p256verify, precompile_bn254_pairing |
+
+[PERF_REVIEW.md](PERF_REVIEW.md) holds the diagnosis behind each row.
+
+## Where C is still behind
+
+Workloads at 1.15× Zig's warm time or worse in the final job. No profiler runs
+in the container (`perf` is unavailable), so the last column separates what
+the code shows from what is a guess.
+
+| Workload | Warm C / Zig | What is known |
+| --- | ---: | --- |
+| curve_tricrypto2 | 1.73× | Not profiled. Guess: wide `MULMOD` and `DIV`, which go through GMP in `modular_wide` and Knuth D in `divide_wide`. |
+| uniswap_v3_pool | 1.58× | Not profiled. Same guess: 512-bit `mulDiv` math. |
+| precompile_bn254_pairing | 1.50× | Library time in mcl. This revision already removed a duplicate G2 subgroup check. |
+| precompile_p256verify | 1.41× | Library time in OpenSSL `ECDSA_do_verify`. This revision already removed the order multiplication. |
+| universal_router | 1.39× | Not profiled. |
+| precompile_kzg | 1.35× | Library time in c-kzg `verify_kzg_proof`. |
+| precompile_ecrecover | 1.31× | Library time in libsecp256k1 recovery. |
+| precompile_bls12_381 | 1.30× | Library time in blst on a 4 µs workload. |
+| hash_10k | 1.29× | 10,000 `KECCAK256` calls; the scalar permutation in `core.c` is the remaining cost. |
+| univ2_router | 1.17× | Not profiled. 1.6 µs workload, within run-to-run noise. |
+| entry_point_v0_7 | 1.16× | Not profiled. |
+
+## Measurements
+
+Medians in nanoseconds from job `a7a687535f9589ed07231d13`. "Old" is baseline C
+`271aba8`, "New" is this revision. Gas is identical across all three binaries
+and both modes.
+
+| Workload | Gas | Warm old | Warm new | Warm Zig | New / Zig | Cold old | Cold new | Cold Zig | New / Zig |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| aggregation_router_v6 | 321,324 | 240,641 | 130,471 | 126,320 | 1.03× | 1,517,682 | 281,190 | 283,241 | 0.99× |
+| airdrop | 23,435 | 370 | 250 | 570 | 0.44× | 1,430 | 1,070 | 1,720 | 0.62× |
+| balancer_vault | 77,348 | 64,940 | 29,350 | 32,590 | 0.90× | 403,751 | 90,700 | 89,890 | 1.01× |
+| bswap64 | 21,986 | 3,700 | 660 | 1,280 | 0.52× | 4,300 | 930 | 1,970 | 0.47× |
+| bswap64_opt | 21,836 | 1,460 | 410 | 1,240 | 0.33× | 2,140 | 820 | 1,149 | 0.71× |
+| burntpix | 92,399,448 | 77,493,755 | 26,458,493 | 29,237,377 | 0.90× | 103,894,767 | 25,636,722 | 31,335,671 | 0.82× |
+| cold_large_contract | 21,036 | 210 | 150 | 650 | 0.23× | 6,690 | 370 | 540 | 0.69× |
+| counter | 43,363 | 290 | 190 | 720 | 0.26× | 1,100 | 560 | 1,500 | 0.37× |
+| curve_3pool | 55,057 | 29,910 | 12,080 | 12,790 | 0.94× | 51,590 | 34,280 | 24,650 | 1.39× |
+| curve_stableswap | 157,780 | 93,611 | 36,330 | 33,311 | 1.09× | 150,421 | 50,240 | 52,910 | 0.95× |
+| curve_tricrypto2 | 100,307 | 88,330 | 38,750 | 22,450 | 1.73× | 276,650 | 75,820 | 68,880 | 1.10× |
+| deep_call_revert | 745,513 | 173,950 | 5,740 | 16,690 | 0.34× | 176,650 | 8,249 | 106,561 | 0.08× |
+| entry_point_v0_7 | 251,245 | 253,861 | 173,941 | 149,470 | 1.16× | 869,692 | 261,451 | 256,050 | 1.02× |
+| erc20_transfer | 13,529,850 | 8,863,524 | 6,505,221 | 5,960,690 | 1.09× | 12,928,410 | 5,694,100 | 6,515,400 | 0.87× |
+| factorial | 87,203 | 44,050 | 17,070 | 16,840 | 1.01× | 69,970 | 13,350 | 19,340 | 0.69× |
+| fiat_token | 23,445 | 410 | 270 | 580 | 0.47× | 8,720 | 420 | 870 | 0.48× |
+| fibonacci | 84,203 | 48,740 | 16,900 | 19,940 | 0.85× | 69,030 | 22,480 | 14,380 | 1.56× |
+| hash_10k | 2,572,907 | 5,460,108 | 4,014,807 | 3,107,235 | 1.29× | 6,061,910 | 3,521,245 | 3,536,446 | 1.00× |
+| loop_arithmetic | 154,141 | 212,630 | 57,320 | 52,630 | 1.09× | 257,370 | 53,730 | 67,230 | 0.80× |
+| loop_create2_deploy | 1,103,743 | 51,141 | 35,390 | 81,130 | 0.44× | 43,151 | 28,330 | 63,500 | 0.45× |
+| loop_keccak_unique | 199,200 | 887,582 | 670,821 | 694,361 | 0.97× | 888,652 | 635,101 | 638,741 | 0.99× |
+| loop_memory | 143,910 | 165,690 | 37,080 | 62,660 | 0.59× | 181,781 | 50,310 | 42,670 | 1.18× |
+| loop_staticcall | 68,576 | 67,360 | 35,290 | 32,800 | 1.08× | 50,400 | 31,500 | 34,730 | 0.91× |
+| loop_storage | 427,409 | 88,810 | 29,230 | 25,510 | 1.15× | 152,720 | 35,190 | 51,230 | 0.69× |
+| loop_transient_storage | 540,116 | 230,780 | 93,051 | 92,810 | 1.00× | 216,431 | 91,950 | 92,050 | 1.00× |
+| onchain_lm_v2 | 456,640,284 | 578,752,733 | 179,748,370 | 185,964,840 | 0.97× | 775,886,981 | 172,365,408 | 191,003,068 | 0.90× |
+| precompile_bls12_381 | 29,320 | 5,861 | 4,320 | 3,329 | 1.30× | 4,300 | 4,310 | 3,500 | 1.23× |
+| precompile_bn254_pairing | 140,120 | 1,391,342 | 816,961 | 543,851 | 1.50× | 1,193,612 | 829,831 | 581,671 | 1.43× |
+| precompile_ecrecover | 25,676 | 39,370 | 36,940 | 28,170 | 1.31× | 42,030 | 40,390 | 31,150 | 1.30× |
+| precompile_kzg | 73,988 | 1,340,782 | 1,265,382 | 938,871 | 1.35× | 1,388,722 | 1,319,972 | 959,782 | 1.38× |
+| precompile_modexp | 3,699,628 | 1,383,502 | 1,359,072 | 1,321,992 | 1.03× | 1,365,112 | 1,587,973 | 1,365,642 | 1.16× |
+| precompile_p256verify | 30,460 | 127,080 | 70,640 | 50,180 | 1.41× | 129,220 | 60,860 | 50,980 | 1.19× |
+| precompile_sha256 | 61,900 | 1,120 | 1,010 | 1,080 | 0.94× | 1,160 | 1,030 | 1,180 | 0.87× |
+| push0_proxy | 23,652 | 210 | 160 | 480 | 0.33× | 620 | 211 | 630 | 0.33× |
+| seaport | 24,051 | 900 | 970 | 910 | 1.07× | 3,250 | 1,751 | 2,290 | 0.76× |
+| snailtracer | 205,087,902 | 93,691,621 | 35,027,826 | 35,078,776 | 1.00× | 133,745,275 | 33,010,783 | 43,801,811 | 0.75× |
+| succinct_staking | 49,735 | 9,790 | 6,360 | 6,400 | 0.99× | 166,480 | 11,420 | 17,590 | 0.65× |
+| uniswap_v2_pair | 23,568 | 740 | 590 | 700 | 0.84× | 4,690 | 900 | 1,710 | 0.53× |
+| uniswap_v3_pool | 79,765 | 22,060 | 11,930 | 7,550 | 1.58× | 74,780 | 18,290 | 15,120 | 1.21× |
+| uniswap_v4_pool_manager | 100,521 | 8,460 | 7,320 | 7,200 | 1.02× | 58,960 | 9,710 | 7,310 | 1.33× |
+| univ2_router | 22,601 | 1,820 | 1,570 | 1,340 | 1.17× | 26,320 | 1,990 | 1,569 | 1.27× |
+| universal_router | 116,932 | 86,590 | 44,410 | 32,030 | 1.39× | 509,980 | 50,550 | 71,070 | 0.71× |
+| usdc_proxy | 25,644 | 1,020 | 290 | 960 | 0.30× | 2,310 | 740 | 1,190 | 0.62× |
+| usdt | 41,285 | 5,910 | 2,430 | 3,060 | 0.79× | 19,340 | 4,190 | 3,870 | 1.08× |
+| weth | 51,318 | 2,760 | 1,410 | 2,850 | 0.49× | 7,960 | 3,780 | 4,250 | 0.89× |

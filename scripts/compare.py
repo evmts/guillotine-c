@@ -1,4 +1,9 @@
-"""Run the canonical suite inside cf_run.sh with NEED_BENCH=1."""
+"""Run the canonical suite inside cf_run.sh with NEED_BENCH=1.
+
+Set BASELINE to an earlier guillotine-c-bench binary to time it in the same
+container. Each row then ends with the baseline median, and the baseline must
+return the same gas and output.
+"""
 
 import json
 import os
@@ -21,20 +26,30 @@ def run(binary, engine, path, mode):
     return row
 
 
+KEYS = ("workload", "success", "gas_used", "output_hex")
+
+
 def compare(files, mode):
-    ratios = []
+    baseline = os.getenv("BASELINE")
+    ratios, gains = [], []
     failed = 0
     for path in files:
         a = run("/tmp/bins/guillotine-compare", "guillotine", path, mode)
+        old = run(baseline, "guillotine-c", path, mode) if baseline else None
         b = run("./build/guillotine-c-bench", "guillotine-c", path, mode)
-        diff = [k for k in ("workload", "success", "gas_used", "output_hex")
-                if a[k] != b[k]]
+        diff = [k for k in KEYS if a[k] != b[k]]
+        if old:
+            diff += ["baseline_" + k for k in KEYS if old[k] != b[k]]
+            gains.append(old["median_ns"] / b["median_ns"])
         failed += bool(diff)
         ratios.append(a["median_ns"] / b["median_ns"])
         print(mode, b["workload"], a["gas_used"], b["gas_used"],
               int(a["median_ns"]), int(b["median_ns"]),
-              ",".join(diff) or "PASS", flush=True)
+              ",".join(diff) or "PASS",
+              int(old["median_ns"]) if old else "", flush=True)
     print(mode, "median speed ratio", statistics.median(ratios))
+    if gains:
+        print(mode, "median speedup over baseline", statistics.median(gains))
     return failed
 
 

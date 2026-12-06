@@ -54,14 +54,34 @@ void printhex(Bytes);
 int clz(U);
 U divide_wide(U, U, bool);
 U modular_wide(U, U, U, bool);
-// Operands that fit one limb skip the multi-limb routines.
+// Divide hi:lo by d. The caller guarantees hi < d, so the quotient fits.
+static inline uint64_t div128(uint64_t hi, uint64_t lo, uint64_t d,
+                              uint64_t *rem) {
+#if defined(__x86_64__)
+  uint64_t q, r;
+  __asm__("divq %[d]" : "=a"(q), "=d"(r) : [d] "r"(d), "a"(lo), "d"(hi) : "cc");
+  *rem = r;
+  return q;
+#else
+  unsigned __int128 pair = ((unsigned __int128)hi << 64) | lo;
+  *rem = (uint64_t)(pair % d);
+  return (uint64_t)(pair / d);
+#endif
+}
+// Divisors that fit one limb skip the multi-limb routine: one hardware
+// division when the dividend also fits, otherwise one per dividend limb.
 static inline U divide(U x, U y, bool rem) {
-  if ((x | y) <= UINT64_MAX) {
-    if (!y)
-      return 0;
-    return rem ? (uint64_t)x % (uint64_t)y : (uint64_t)x / (uint64_t)y;
-  }
-  return divide_wide(x, y, rem);
+  if (y > UINT64_MAX)
+    return divide_wide(x, y, rem);
+  uint64_t d = (uint64_t)y, r = 0;
+  if (!d)
+    return 0;
+  if (x <= UINT64_MAX)
+    return rem ? (uint64_t)x % d : (uint64_t)x / d;
+  uint256_t a = {x}, q;
+  for (int j = 3; j >= 0; j--)
+    q.limbs[j] = div128(r, a.limbs[j], d, &r);
+  return rem ? r : q.x;
 }
 static inline U modular(U x, U y, U m, bool mul) {
   if ((x | y | m) <= UINT64_MAX) {

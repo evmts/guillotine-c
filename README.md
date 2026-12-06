@@ -39,7 +39,9 @@ the target range. Each worker validates the transaction signature, applies the
 fork rules, and compares the exception, state root and log hash. Any mismatch,
 file parse error or empty selection fails the run.
 
-To exercise the analyzer on first use, configure a separate build.
+The default build picks a tier per code region by heat. To run every test in
+one tier, configure a separate build with `-DFORCE_TIER1=ON` (compile each
+region on first use) or `-DFORCE_TIER0=ON` (never compile).
 
 ```sh
 NEED_EEST=1 ./scripts/cf_run.sh '
@@ -50,22 +52,33 @@ NEED_EEST=1 ./scripts/cf_run.sh '
 '
 ```
 
+To time an earlier `guillotine-c-bench` binary in the same container, set
+`BASELINE=<path>` for `scripts/compare.py`.
+
 ## Interpreter
 
-- **Tier 0** executes raw bytes. A taken jump lazily allocates a bitmap and
-  advances a scan cursor through the requested destination, skipping PUSH data.
-- **Tier 1** promotes repeatedly called code. One bytecode pass builds a flat
-  schedule with 16-byte slots, inline literals and a PC map. A fixup pass over
-  the schedule resolves forward jumps. Static runs batch gas and stack bounds.
-  GAS, dynamic charges and control flow delimit runs. Fusion covers immediate
-  arithmetic and shifts, address masks, conditional branches, static jumps,
-  DUP and SWAP combinations, DUP2 with MSTORE and consecutive POPs.
-- **Arithmetic** uses Clang's 256-bit integer type with a four-limb little-endian
-  view, computed-goto arithmetic dispatch, narrow fast paths, normalized long
-  division and GMP limb operations for full-width modular intermediates.
-- **State** uses a transaction arena, reusable aligned stack and memory slabs,
-  Robin Hood storage tables, inline warmth flags and an indexed undo journal.
-  Nested calls checkpoint state, refunds and the log buffer.
+- **Handlers** are `preserve_none` functions chained with `musttail`. The
+  frame context, item pointer, stack pointer, gas counter and the four limbs
+  of the top stack word travel in registers. Both tiers run the same handlers.
+- **Tier 0** decodes one instruction at a time and checks stack and gas from a
+  per-fork table. It proves a jump target locally: a 0x5b byte starts an
+  instruction when none of the 32 bytes before it is a PUSH that covers it.
+- **Tier 1** runs a flat schedule of 8-byte items. Each block starts with an
+  item that checks stack bounds and charges static gas once. Blocks end only
+  at GAS, SSTORE, calls, creates and control flow. A schedule fills in one
+  region at a time: the jump map counts visits per entry and compiles a region
+  on its third visit. A frame moves between tiers at jumps. Fusion covers
+  immediate arithmetic and shifts in both operand orders, address masks,
+  conditional branches, static jumps, DUP and SWAP combinations, PUSH with
+  MLOAD or MSTORE, DUP2 with MSTORE and consecutive POPs.
+- **Arithmetic** uses Clang's 256-bit integer type with a four-limb
+  little-endian view, single-limb fast paths, hardware 128-by-64 division,
+  normalized long division and GMP limb operations for full-width modular
+  intermediates.
+- **State** uses a transaction arena backed by a per-thread chunk pool, one
+  contiguous EVM stack region per thread, reusable memory buffers, Robin Hood
+  storage tables, inline warmth flags and an indexed undo journal. Nested
+  calls checkpoint state, refunds and the log buffer.
 - **Precompiles** cover 0x01–0x11 and 0x100 with fork-specific activation and gas.
   The build uses Clang 19, ThinLTO, native CPU tuning, OpenSSL, GMP, pthreads,
   yyjson, secp256k1, blst, c-kzg and mcl. The prebuilt mcl archive requires

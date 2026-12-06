@@ -108,20 +108,6 @@ int clz(U x) {
   return 256;
 }
 typedef unsigned __int128 Wide;
-// Divide hi:lo by d. The caller guarantees hi < d, so the quotient fits.
-static inline uint64_t div128(uint64_t hi, uint64_t lo, uint64_t d,
-                              uint64_t *rem) {
-#if defined(__x86_64__)
-  uint64_t q, r;
-  __asm__("divq %[d]" : "=a"(q), "=d"(r) : [d] "r"(d), "a"(lo), "d"(hi) : "cc");
-  *rem = r;
-  return q;
-#else
-  Wide pair = ((Wide)hi << 64) | lo;
-  *rem = (uint64_t)(pair % d);
-  return (uint64_t)(pair / d);
-#endif
-}
 U divide_wide(U x, U y, bool rem) {
   if (!y)
     return 0;
@@ -132,31 +118,10 @@ U divide_wide(U x, U y, bool rem) {
   uint256_t a = {x}, b = {y}, q = {0}, r = {0};
   int n = 4 - clz(y) / 64, m = 4 - clz(x) / 64;
   if (n == 1) {
-    // Möller–Granlund division by an invariant limb: one divq builds the
-    // reciprocal of the normalized divisor, then each quotient limb costs
-    // two multiplications.
-    unsigned shift = __builtin_clzll(b.limbs[0]);
-    uint64_t d = b.limbs[0] << shift, unused,
-             v = div128(~d, UINT64_MAX, d, &unused),
-             carry = shift ? a.limbs[m - 1] >> (64 - shift) : 0;
-    for (int j = m - 1; j >= 0; j--) {
-      uint64_t low = a.limbs[j] << shift;
-      if (shift && j)
-        low |= a.limbs[j - 1] >> (64 - shift);
-      Wide t = (Wide)v * carry + (((Wide)carry << 64) | low);
-      uint64_t digit = (uint64_t)(t >> 64) + 1, r = low - digit * d;
-      if (r > (uint64_t)t) {
-        digit--;
-        r += d;
-      }
-      if (r >= d) {
-        digit++;
-        r -= d;
-      }
-      q.limbs[j] = digit;
-      carry = r;
-    }
-    return rem ? carry >> shift : q.x;
+    uint64_t carry = 0;
+    for (int j = m - 1; j >= 0; j--)
+      q.limbs[j] = div128(carry, a.limbs[j], b.limbs[0], &carry);
+    return rem ? carry : q.x;
   }
   // Knuth D. Normalize so the high divisor limb is at least 2^63.
   unsigned shift = __builtin_clzll(b.limbs[n - 1]);
