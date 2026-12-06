@@ -79,6 +79,14 @@ enum {
   H_DUP_DUP_EQ_JUMPI,
   H_PUSH_SWAP1_DIV,
   H_MUL_ADD,
+  H_SWAP1_POP,
+  H_COUNTDOWN,
+  H_WIDE_ADD,
+  H_WIDE_AND,
+  H_WIDE_OR,
+  H_WIDE_XOR,
+  H_DUP_SHIFT_XOR,
+  H_DUP_ISZERO_JUMPI,
 
 #define X(N, O, E) H_IMM_##N, H_DUP_##N, H_SWAP_##N, H_RIMM_##N,
   BINOPS(X)
@@ -98,9 +106,6 @@ struct Schedule {
   DispatchItem *items, *end;
   uint32_t *map;
   uint32_t count;
-#ifdef INSTRUMENT_VM
-  Span *spans;
-#endif
 };
 static const uint16_t fused[256] = {
 #define X(N, O, E) [O] = H_IMM_##N,
@@ -368,7 +373,6 @@ Schedule *compile_code(Arena *ar, Bytes code, int fork) {
   s->end = s->items + 3 * n + 16;
   s->map = alloc(ar, (n + 1) * 4);
   memset(s->map, 255, (n + 1) * 4);
-  OBSERVE(s->spans = alloc(ar, (3 * n + 16) * sizeof(Span)));
   s->count = 0;
   return s;
 }
@@ -382,7 +386,6 @@ static __attribute__((noinline)) uint32_t region(Schedule *s, Bytes code,
   pthread_once(&tables, init_tables);
 #ifdef INSTRUMENT_VM
   uint64_t started = clock_ns();
-  Span span = {0};
 #endif
   const OpInfo *tab = optab[fork];
   const B *c = code.p;
@@ -395,8 +398,7 @@ static __attribute__((noinline)) uint32_t region(Schedule *s, Bytes code,
   do {                                                                         \
     if (!block) {                                                              \
       block = out++;                                                           \
-      OBSERVE(trace.blocks++;                                                  \
-              s->spans[block - s->items] = (Span){(uint16_t)pc, op == 0x5b});  \
+      OBSERVE(if (trace.dispatch) trace.blocks++);                             \
       need = peak = delta = 0;                                                 \
       gas = 0;                                                                 \
     }                                                                          \
@@ -412,7 +414,6 @@ static __attribute__((noinline)) uint32_t region(Schedule *s, Bytes code,
   } while (0)
 #define USE(x)                                                                 \
   do {                                                                         \
-    OBSERVE(span.count++);                                                     \
     const OpInfo *q = &tab[x];                                                 \
     if (q->need - delta > need)                                                \
       need = q->need - delta;                                                  \
@@ -423,7 +424,6 @@ static __attribute__((noinline)) uint32_t region(Schedule *s, Bytes code,
   } while (0)
 #define EMIT(H, A, V)                                                          \
   do {                                                                         \
-    OBSERVE(s->spans[out - s->items] = span; span.count = 0);                  \
     *out++ = (DispatchItem){.h = (H), .a = (A), .b = (V)};                     \
   } while (0)
 // Static targets stay code offsets. Offset n never maps to an item, and a
@@ -442,13 +442,12 @@ static __attribute__((noinline)) uint32_t region(Schedule *s, Bytes code,
 #define FUSABLE(x) (fused[x] && tab[x].need != INVALID)
   while (pc < n) {
     B op = c[pc];
-    OBSERVE(span.pc = pc);
     if (op == 0x5b) {
       CLOSE();
       if (s->map[pc] < SEEN) {
         // Join the region that already owns this JUMPDEST. The item sits
         // outside any block, so it charges nothing.
-        EMIT(H_JUMP_S, 0, (uint32_t)pc);
+        EMIT(H_FALL, 0, (uint32_t)pc);
         goto done;
       }
       OPEN();
@@ -461,7 +460,6 @@ static __attribute__((noinline)) uint32_t region(Schedule *s, Bytes code,
       CLOSE();
     OPEN();
     if (tab[op].need == INVALID) {
-      OBSERVE(span.count = 1);
       EMIT(0xfe, 0, 0);
       goto done;
     }
@@ -483,14 +481,19 @@ static __attribute__((noinline)) uint32_t region(Schedule *s, Bytes code,
       USE(nb);
       EMIT(H_MUL_ADD, 0, 0);
       pc += 2;
-    } else if (op >= 0x60 && op <= 0x7f) {
+    } else if (op >= 0x5f && op <= 0x7f) {
       size_t len = op - 0x5f, next = pc + 1 + len;
-      U imm = immediate(code, pc + 1, len);
+      U imm = len ? immediate(code, pc + 1, len) : 0;
       nb = next < n ? c[next] : 0;
       B after = next + 1 < n ? c[next + 1] : 0;
       USE(op);
       pc = next + 1;
-      if (nb == 0x56) {
+      if (!imm && (nb == 1 || nb == 0x17 || nb == 0x18 || nb == 0x50 ||
+                   ((nb == 0x1b || nb == 0x1c || nb == 0x1d) && FUSABLE(nb)))) {
+        // Identity operations consume gas and require the intermediate stack
+        // height even though there is no instruction left to dispatch.
+        USE(nb);
+      } else if (nb == 0x56) {
         USE(nb);
         EMIT(H_JUMP_S, 0, DEST(imm));
         goto done;
@@ -514,12 +517,24 @@ static __attribute__((noinline)) uint32_t region(Schedule *s, Bytes code,
         USE(after);
         EMIT(fused[after] + 3, 0, (uint32_t)imm);
         pc++;
-      } else if (imm <= UINT32_MAX && (nb == 0x51 || nb == 0x52)) {
+      } else if (imm <= UINT32_MAX && (nb == 0x51 || nb == 0x52) &&
+                 !(nb == 0x51 && after >= 0x60 && after <= 0x7f &&
+                   next + after - 0x5d < n && c[next + after - 0x5d] == 0x1d)) {
         USE(nb);
         EMIT(nb == 0x51 ? H_PUSH_MLOAD : H_PUSH_MSTORE, 0, (uint32_t)imm);
       } else if (nb == 0x16 && imm == MASK) {
         USE(nb);
         EMIT(H_MASK160, 0, 0);
+      } else if (imm > UINT32_MAX &&
+                 (nb == 1 || nb == 0x16 || nb == 0x17 || nb == 0x18)) {
+        USE(nb);
+        EMIT(nb == 1      ? H_WIDE_ADD
+             : nb == 0x16 ? H_WIDE_AND
+             : nb == 0x17 ? H_WIDE_OR
+                          : H_WIDE_XOR,
+             0, 0);
+        memcpy(out, &imm, 32);
+        out += 4;
       } else {
         pc = next;
         if (imm <= UINT32_MAX)
@@ -554,10 +569,39 @@ static __attribute__((noinline)) uint32_t region(Schedule *s, Bytes code,
       pc++;
       B third = pc + 1 < n ? c[pc + 1] : 0;
       B pushop = pc + 2 < n ? c[pc + 2] : 0;
-      if (dup && nb >= 0x80 && nb <= 0x8f &&
-          (third == 0x10 || third == 0x11 || third == 0x14) && pushop >= 0x60 &&
-          pushop <= 0x7f && pc + 3 + (pushop - 0x5f) < n &&
-          c[pc + 3 + (pushop - 0x5f)] == 0x57) {
+      // SWAPn, PUSH1 k, SWAP1, SUB, DUP1, SWAP(n+1), SWAP1,
+      // PUSH target, JUMPI. Only slot n changes, even on fallthrough.
+      if (!dup && op < 0x9f && nb == 0x60 && pushop == 0x90 && pc + 7 < n &&
+          c[pc + 3] == 3 && c[pc + 4] == 0x80 && c[pc + 5] == op + 1 &&
+          c[pc + 6] == 0x90 && c[pc + 7] >= 0x60 && c[pc + 7] <= 0x7f &&
+          pc + 8 + (c[pc + 7] - 0x5f) < n &&
+          c[pc + 8 + (c[pc + 7] - 0x5f)] == 0x57) {
+        size_t len = c[pc + 7] - 0x5f;
+        U dest = immediate(code, pc + 8, len);
+        USE(nb);
+        USE(0x90);
+        USE(3);
+        USE(0x80);
+        USE(op + 1);
+        USE(0x90);
+        USE(c[pc + 7]);
+        USE(0x57);
+        EMIT(H_COUNTDOWN, (third << 8) | (op - 0x8f), DEST(dest));
+        pc += 9 + len;
+        CAP();
+      } else if (op == 0x80 && nb == 0x60 &&
+                 (pushop == 0x1b || pushop == 0x1c) && FUSABLE(pushop) &&
+                 pc + 3 < n && c[pc + 3] == 0x18) {
+        USE(nb);
+        USE(pushop);
+        USE(0x18);
+        EMIT(H_DUP_SHIFT_XOR, pushop, third);
+        pc += 4;
+      } else if (dup && nb >= 0x80 && nb <= 0x8f &&
+                 (third == 0x10 || third == 0x11 || third == 0x14) &&
+                 pushop >= 0x60 && pushop <= 0x7f &&
+                 pc + 3 + (pushop - 0x5f) < n &&
+                 c[pc + 3 + (pushop - 0x5f)] == 0x57) {
         size_t len = pushop - 0x5f;
         U dest = immediate(code, pc + 3, len);
         USE(nb);
@@ -570,6 +614,21 @@ static __attribute__((noinline)) uint32_t region(Schedule *s, Bytes code,
              (op - 0x80) | ((nb - 0x80) << 4), DEST(dest));
         pc += 4 + len;
         CAP();
+      } else if (dup && nb == 0x15 && third >= 0x60 && third <= 0x7f &&
+                 pc + 2 + (third - 0x5f) < n &&
+                 c[pc + 2 + (third - 0x5f)] == 0x57) {
+        size_t len = third - 0x5f;
+        U dest = immediate(code, pc + 2, len);
+        USE(nb);
+        USE(third);
+        USE(0x57);
+        EMIT(H_DUP_ISZERO_JUMPI, op - 0x80, DEST(dest));
+        pc += 3 + len;
+        CAP();
+      } else if (op == 0x90 && nb == 0x50) {
+        USE(nb);
+        EMIT(H_SWAP1_POP, 0, 0);
+        pc++;
       } else if (dup && nb == 1 && third == 0x51) {
         USE(nb);
         USE(third);
@@ -619,7 +678,7 @@ done:
   s->count = (uint32_t)(out - s->items);
   if (c[start] != 0x5b)
     s->map[start] = first;
-  OBSERVE(trace.compile_ns += clock_ns() - started);
+  OBSERVE(if (trace.dispatch) trace.compile_ns += clock_ns() - started);
   return first;
 #undef CAP
 #undef OPEN
@@ -688,7 +747,7 @@ Result invoke(World *w, Frame f, U target, int op) {
   Result r;
   int id = create ? 0 : pre_id(w->fork, target);
   if (id) {
-    OBSERVE(if (trace.triples) trace.pre[id]++);
+    OBSERVE(if (trace.dispatch) trace.pre[id]++);
     r = precompile(w, id, f.input, f.gas);
   } else {
     if (create)
@@ -785,7 +844,7 @@ static inline size_t backstep(const B *c, size_t at) {
 // Step back to the nearest covering candidate until that holds, then decode
 // forward. This avoids scanning the contract from offset zero.
 static bool jumpdest(Bytes code, size_t t) {
-  OBSERVE(if (trace.triples) trace.proofs++);
+  OBSERVE(if (trace.dispatch) trace.proofs++);
   const B *c = code.p;
   size_t at = t;
   for (int steps = 0; at; steps++) {
@@ -893,7 +952,6 @@ typedef struct {
   // Jump targets this frame already proved, stored as target + 1.
   uint32_t proven[16];
 #ifdef INSTRUMENT_VM
-  uint32_t history;
   bool in_tier1;
 #endif
   Result r;
@@ -912,12 +970,14 @@ static Handler *const T[H_COUNT];
 #define TAIL(fn) __attribute__((musttail)) return fn(PASS)
 // Count actual scheduled dispatches, including BEGIN and region links.
 #define DISPATCH_PROFILE()                                                     \
-  OBSERVE(if (trace.triples && ip->h != H_T0NEXT) {                            \
+  OBSERVE(if (trace.dispatch && ip->h != H_T0NEXT) {                           \
     if (!c->in_tier1) {                                                        \
       trace.promotions++;                                                      \
       c->in_tier1 = true;                                                      \
     }                                                                          \
-    record_item(c->code, c->sched->spans[ip - c->items], ip->h, &c->history);  \
+    trace.dispatches++;                                                        \
+    if (fusion[ip->h])                                                         \
+      trace.fusions[ip->h]++;                                                  \
   })
 #define NEXT                                                                   \
   do {                                                                         \
@@ -940,7 +1000,6 @@ static Handler *const T[H_COUNT];
     t0 = (uint64_t)(x);                                                        \
     t1 = t2 = t3 = 0;                                                          \
   } while (0)
-// Drop the top k words. The word below them becomes the top.
 // Stack spills come from four registers. Keep reloads scalar to avoid
 // combining partially overlapping stores into a stalled 32-byte load.
 static inline U reload(const U *p) {
@@ -948,6 +1007,7 @@ static inline U reload(const U *p) {
   const volatile Limb *v = (const volatile Limb *)p;
   return (uint256_t){.limbs = {v[0], v[1], v[2], v[3]}}.x;
 }
+// Drop the top k words. The word below them becomes the top.
 #define DROP(k)                                                                \
   do {                                                                         \
     SET(reload(sp - (k)));                                                     \
@@ -1107,11 +1167,13 @@ H(t0_next) {
   if (trace.steps)
     trace_step(pc, op, gas, o->cost, c->f->depth, c->stack, DEPTH, TOP, c->size,
                c->w->refund);
-  else if (trace.triples &&
+  else if (trace.raw)
+    record_op(op);
+  else if (trace.dispatch &&
            !(op == 0x5b && c->sched && c->map[pc] < SEEN && gas >= 1)) {
     c->in_tier1 = false;
     trace.dispatches++;
-    record_op(&c->history, op);
+    trace.tier0++;
   }
 #endif
   if ((uint32_t)(DEPTH - o->need) > o->span)
@@ -1302,6 +1364,10 @@ H(op_exp) {
   U a = TOP, b = reload(sp - 1), r = 1;
   sp--;
   CHARGE((32 - clz(b) / 8) * (c->h >= Spurious ? 50 : 10));
+  if (a == 2) {
+    SET(b >= 256 ? 0 : (U)1 << (unsigned)b);
+    NEXT;
+  }
   while (b) {
     if (b & 1)
       r = multiply(r, a);
@@ -1433,6 +1499,41 @@ H(dup_add_mload) {
   U offset = TOP + (ip->a ? reload(sp - ip->a) : TOP);
   MEM(offset, 32);
   SET(load(c->mem + (size_t)offset, 32));
+  NEXT;
+}
+H(countdown) {
+  U *counter = sp - (ip->a & 255);
+  U next = reload(counter) - (ip->a >> 8);
+  *counter = next;
+  if (next)
+    LAND(ip->b, false);
+  NEXT;
+}
+H(dup_shift_xor) {
+  U x = TOP;
+  SET(x ^ (ip->a == 0x1b ? x << ip->b : x >> ip->b));
+  NEXT;
+}
+#define WIDE(name, op)                                                         \
+  H(name) {                                                                    \
+    U value;                                                                   \
+    memcpy(&value, ip + 1, 32);                                                \
+    SET(TOP op value);                                                         \
+    ip += 4;                                                                   \
+    NEXT;                                                                      \
+  }
+WIDE(wide_add, +)
+WIDE(wide_and, &)
+WIDE(wide_or, |)
+WIDE(wide_xor, ^)
+#undef WIDE
+H(swap1_pop) {
+  sp--;
+  NEXT;
+}
+H(dup_iszero_jumpi) {
+  if (!(ip->a ? reload(sp - ip->a) : TOP))
+    LAND(ip->b, false);
   NEXT;
 }
 H(mul_add) {
@@ -1757,6 +1858,14 @@ static Handler *const T[H_COUNT] = {
     [H_DUP_DUP_EQ_JUMPI] = dup_dup_eq_jumpi,
     [H_PUSH_SWAP1_DIV] = push_swap1_div,
     [H_MUL_ADD] = mul_add,
+    [H_SWAP1_POP] = swap1_pop,
+    [H_COUNTDOWN] = countdown,
+    [H_DUP_SHIFT_XOR] = dup_shift_xor,
+    [H_WIDE_ADD] = wide_add,
+    [H_WIDE_AND] = wide_and,
+    [H_WIDE_OR] = wide_or,
+    [H_WIDE_XOR] = wide_xor,
+    [H_DUP_ISZERO_JUMPI] = dup_iszero_jumpi,
     [0x00] = op_stop,
     [0x08] = op_addmod,
     [0x09] = op_mulmod,
@@ -1873,7 +1982,7 @@ Result execute(World *w, Frame f) {
 #else
   c->threshold = (uint32_t)(c->code.n >> HEAT_SHIFT);
 #endif
-  OBSERVE(if (trace.steps) c->threshold = UINT32_MAX);
+  OBSERVE(if (trace.steps || trace.raw) c->threshold = UINT32_MAX);
   if (c->code.n <= MAX_SCHEDULED) {
     if ((c->owner && c->owner->schedule) || *c->heat >= c->threshold)
       adopt(c);

@@ -135,12 +135,17 @@ static U reduce_limbs(const uint64_t *a, int m, U y, bool rem) {
   }
   b.x <<= shift;
   memcpy(v, b.limbs, sizeof(v));
+  uint64_t unused;
+  uint64_t inverse =
+      m - n >= 2 ? div128(~v[n - 1], UINT64_MAX, v[n - 1], &unused) : 0;
   for (int j = m - n; j >= 0; j--) {
     Wide pair = ((Wide)u[j + n] << 64) | u[j + n - 1];
     uint64_t digit = UINT64_MAX, low;
     Wide residue;
     if (u[j + n] < v[n - 1]) {
-      digit = div128(u[j + n], u[j + n - 1], v[n - 1], &low);
+      digit = m - n >= 2
+                  ? recip_digit(u[j + n], u[j + n - 1], v[n - 1], inverse, &low)
+                  : div128(u[j + n], u[j + n - 1], v[n - 1], &low);
       residue = low;
     } else
       residue = pair - (Wide)digit * v[n - 1];
@@ -177,8 +182,38 @@ U divide_wide(U x, U y, bool rem) {
     return rem ? (uint64_t)x % (uint64_t)y : (uint64_t)x / (uint64_t)y;
   if (x < y)
     return rem ? x : 0;
+  if (x - y < y)
+    return rem ? x - y : 1;
   uint256_t a = {x};
   return reduce_limbs(a.limbs, 4 - clz(x) / 64, y, rem);
+}
+// For a full-width modulus the upper half of a reduced product is
+// already below m. Keep the four-limb remainder in registers and shift
+// one dividend limb into it per digit. Knuth's leading-limb estimate can
+// overshoot by at most two, so add the divisor back until nonnegative.
+static inline U reduce_product(const uint64_t t[8], U m, U upper) {
+  unsigned s = __builtin_clzll((uint64_t)(m >> 192));
+  U d = m << s;
+  uint64_t top = d >> 192, unused;
+  uint64_t inverse = div128(~top, UINT64_MAX, top, &unused);
+  U r = (upper << s) | ((Wide)t[3] << s >> 64);
+  typedef unsigned _BitInt(320) Window;
+  for (int j = 3; j >= 0; --j) {
+    uint64_t hi = r >> 192, lo = r >> 128;
+    uint64_t q =
+        hi == top ? UINT64_MAX : recip_digit(hi, lo, top, inverse, &unused);
+    uint64_t limb = t[j] << s;
+    if (j)
+      limb |= (Wide)t[j - 1] << s >> 64;
+    Window diff = (((Window)r << 64) | limb) - (Window)d * q;
+    if (diff >> 319) {
+      diff += d;
+      if (diff >> 319)
+        diff += d;
+    }
+    r = (U)diff;
+  }
+  return r >> s;
 }
 U modular_wide(U x, U y, U m, bool mul) {
   if (!m)
@@ -201,6 +236,10 @@ U modular_wide(U x, U y, U m, bool mul) {
       }
       t[i + 4] = carry;
     }
+    U upper;
+    memcpy(&upper, t + 4, 32);
+    if ((m >> 192) && upper < m)
+      return reduce_product(t, m, upper);
   } else {
     U sum = x + y;
     if (x < m && y < m)

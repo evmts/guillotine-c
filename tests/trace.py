@@ -82,4 +82,19 @@ with TemporaryDirectory() as tmp:
     _, p = check(root, "7f80" + "00"*31 + "5f525f5160c01d5f5260205ff3")
     assert p["output_hex"] == "0x" + "ff"*24 + "80" + "00"*7
     assert ["MLOAD_PUSH_SAR", 1] in p["top_fusions"]
+    # A failed block guard still has a logical opcode stream.
+    steps, p = check(root, "600101")
+    assert len(steps) == 2 and not p["success"]
+    steps, p = check(root, "6003600690045f5260205ff3")
+    assert int(p["output_hex"], 16) == 0
+    assert ["PUSH_SWAP1_DIV", 1] in p["top_fusions"]
+    steps, p = check(root, "60016002808210600b57fe5b00")
+    assert p["success"] and ["DUP_DUP_LT_PUSH_JUMPI", 1] in p["top_fusions"]
+    steps, p = check(root, "60035f5b60010190600190038091906003575f5260205ff3")
+    assert int(p["output_hex"], 16) == 3
+    assert any(name.startswith("SWAP_PUSH_SWAP1_SUB") and n == 3
+               for name, n in p["top_fusions"])
+    _, p = check(root, "602a602052601060108101515f5260205ff3")
+    assert int(p["output_hex"], 16) == 42
+    assert ["DUP_ADD_MLOAD", 1] in p["top_fusions"]
     print("canonical trace and profile checks passed")

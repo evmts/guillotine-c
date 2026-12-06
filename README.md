@@ -57,6 +57,32 @@ NEED_EEST=1 ./scripts/cf_run.sh '
 To time an earlier `guillotine-c-bench` binary in the same container, set
 `BASELINE=<path>` for `scripts/compare.py`.
 
+## Tracing
+
+Use one trace flag per invocation. Pass a file path or `-` for stdout.
+Both flags bypass benchmark sampling.
+
+```sh
+NEED_BENCH=1 USE_BUILD_CACHE=1 ./scripts/cf_run.sh '
+  ./build/guillotine-c-bench --workload /tmp/workloads/counter.json --trace -
+  ./build/guillotine-c-bench --workload /tmp/workloads/factorial.json --mode warm --trace-profile -
+  python3 tests/trace.py
+'
+```
+
+`--trace` runs once in Tier 0. Each NDJSON line shows the frame before an
+opcode, including static gas cost (zero for fully dynamic charges), memory
+size, transaction refund and bottom-to-top stack. The last line summarizes
+the transaction. Step numbers continue across child calls.
+
+`--trace-profile` reports a single JSON object. A normal execution supplies
+`wall_ns`. A separately compiled interpreter replays the same cold or warm
+start to count dispatches, compilation, promotions, proofs, fusions and
+precompiles. An unfused replay counts logical opcodes and transaction-wide
+trigrams, including instructions hidden by a failing block guard. All three
+executions must agree on status, gas and output. The normal interpreter
+contains no tracing branches or counters.
+
 ## Interpreter
 
 - **Handlers** are `preserve_none` functions chained with `musttail`. The
@@ -71,15 +97,17 @@ To time an earlier `guillotine-c-bench` binary in the same container, set
   region at a time: the jump map counts visits per entry and compiles a region
   on its third visit. A frame moves between tiers at jumps. Fusion covers
   immediate arithmetic and shifts in both operand orders, address masks,
-  conditional branches, static jumps, DUP and SWAP combinations, PUSH with
-  MLOAD or MSTORE, DUP2 with MSTORE and consecutive POPs.
+  conditional branches, static jumps, DUP and SWAP combinations,
+  indexed loads, signed high-limb loads, constant division, countdown loops
+  and consecutive POPs.
 - **Arithmetic** uses Clang's 256-bit integer type with a four-limb
   little-endian view, single-limb fast paths, hardware 128-by-64 division,
-  normalized long division and GMP limb operations for full-width modular
-  intermediates.
+  prepared reciprocals and normalized long division. Native C reduction
+  handles the full 257-bit ADDMOD sum and 512-bit MULMOD product.
 - **State** uses a transaction arena backed by a per-thread chunk pool, one
-  contiguous EVM stack region per thread, reusable memory buffers, Robin Hood
-  storage tables, inline warmth flags and an indexed undo journal. Nested
+  contiguous EVM stack region per thread, reusable memory buffers and
+  open-addressed storage tables. A 64-entry memo points to stable slots
+  containing original, current and transient values plus warmth. Nested
   calls checkpoint state, refunds and the log buffer.
 - **Precompiles** cover 0x01–0x11 and 0x100 with fork-specific activation and gas.
   The build uses Clang 19, ThinLTO, native CPU tuning, OpenSSL, GMP, pthreads,

@@ -96,6 +96,23 @@ static inline Divisor divisor(uint64_t d) {
   uint64_t unused;
   return (Divisor){d, div128(~d, UINT64_MAX, d, &unused), shift};
 }
+// One normalized two-by-one division, with hi < d.
+static inline uint64_t recip_digit(uint64_t hi, uint64_t lo, uint64_t d,
+                                   uint64_t inverse, uint64_t *rem) {
+  Wide est = (Wide)inverse * hi + (((Wide)hi << 64) | lo);
+  uint64_t digit = (est >> 64) + 1;
+  uint64_t r = lo - digit * d;
+  if (r > (uint64_t)est) {
+    --digit;
+    r += d;
+  }
+  if (r >= d) {
+    ++digit;
+    r -= d;
+  }
+  *rem = r;
+  return digit;
+}
 // Möller–Granlund division. Normalize adjacent limbs, estimate each digit
 // with the reciprocal, then correct against the low half of the estimate.
 static inline U divide_prepared(U x, Divisor v, bool rem) {
@@ -109,17 +126,7 @@ static inline U divide_prepared(U x, Divisor v, bool rem) {
     uint64_t lo = a.limbs[i] << s;
     if (s && i)
       lo |= a.limbs[i - 1] >> (64 - s);
-    Wide est = (Wide)v.inverse * r + (((Wide)r << 64) | lo);
-    uint64_t digit = (est >> 64) + 1;
-    r = lo - digit * v.d;
-    if (r > (uint64_t)est) {
-      --digit;
-      r += v.d;
-    }
-    if (r >= v.d) {
-      ++digit;
-      r -= v.d;
-    }
+    uint64_t digit = recip_digit(r, lo, v.d, v.inverse, &r);
     q.limbs[i] = digit;
   }
   return rem ? r >> s : q.x;
@@ -135,6 +142,10 @@ static inline U divide(U x, U y, bool rem) {
   if (x >> 128)
     return divide_prepared(x, divisor(d), rem);
   uint256_t a = {x}, q = {0};
+  if (a.limbs[1] < d) {
+    uint64_t digit = div128(a.limbs[1], a.limbs[0], d, &r);
+    return rem ? r : digit;
+  }
   for (int j = 1; j >= 0; j--)
     q.limbs[j] = div128(r, a.limbs[j], d, &r);
   return rem ? r : q.x;

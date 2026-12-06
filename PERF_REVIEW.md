@@ -101,7 +101,14 @@ C/Zig time ratio went from 1.76× to 1.00× warm and from 2.53× to 0.90× cold.
    and repeats, then decodes forward. This is Zig Guillotine's
    `coverBackstep` rule.
 
-## Not done
+## Follow-up
+
+The cross-language sprint implemented native wide modular reduction, reciprocal
+division, numeric fusions, scalar stack reloads, rolling-parity Keccak and a
+64-entry storage memo. The benchmark now supports opcode traces and adaptive
+dispatch profiles. See [BENCHMARKS.md](BENCHMARKS.md) for new measurements.
+
+## Open questions at the time of the original review
 
 - **Wide modular arithmetic.** `ADDMOD` and `MULMOD` above 64 bits still call
   GMP. The two Vyper/Uniswap math workloads are the worst warm ratios left.

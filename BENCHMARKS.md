@@ -1,6 +1,105 @@
 # Verification and benchmarks
 
-## Correctness
+## Cross-language sprint
+
+The 214-workload fleet suite measured **1.460× warm and 1.623× cold**
+relative to Zig Guillotine, with **428/428 exact results**. The combined
+score was **1.515×**. In this section speed is Zig time divided by C time,
+so higher is faster. Cloudflare job `1cc7f0a00adf9357ff79a4fe` ran both
+engines in the same four-vCPU container.
+
+| Mode | Fleet board C before | Tiered score | Micro | Combo | Realistic | Flat mean | C wins |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Warm | 1.167× | 1.460× | 1.530× | 1.614× | 1.278× | 1.439× | 144/214 |
+| Cold | 1.296× | 1.623× | 1.625× | 1.847× | 1.450× | 1.638× | 143/214 |
+
+The historical C++23 scores were 1.584× warm and 1.369× cold. The board
+figures come from separate jobs. This run compared C and Zig directly.
+The fleet runner uses clipped ratios and a geometric mean weighted 35%
+micro, 30% combo and 35% realistic. Its overall score weights warm at 65%
+and cold at 35%.
+
+Three more full rounds in job `0991d7011f61e4f6cae7c22b` returned warm/cold
+scores of 1.503×/1.556×, 1.446×/1.583× and 1.426×/1.707×. All six mode runs
+matched Zig on every workload. Every round cleared 1.4× in both modes.
+
+### Verification
+
+| Check | Result | Cloudflare job |
+| --- | --- | --- |
+| Adaptive release, units and EEST v21.0.3 | 66,652 passed, 0 failed | `c2c0a71b1ff86ad942b7f239` |
+| Forced Tier 1 UBSan, units and EEST | 66,652 passed, 0 failed | `f4887f22959f1dbd4967daec` |
+| Forced Tier 0 UBSan, units and EEST | 66,652 passed, 0 failed | `7a836e587836a3cd708d75ee` |
+| Canonical CLI checks and 45-workload Zig parity | Passed, 90/90 exact | `1cc7f0a00adf9357ff79a4fe` |
+| Cold and warm profile JSON across the fleet | 428/428 parsed, tier totals matched | `4aa03b405fbc4821d7074c6e` |
+
+Both forced builds used `-fsanitize=undefined -fno-sanitize-recover=all`.
+Unit tests compare 50,000 deterministic cases against GMP for multiplication,
+division, remainder, ADDMOD and MULMOD. An additional product in each case
+exercises the four-limb reduction path across all 64 normalization shifts.
+Storage checks cover memo eviction, account separation, growth and rollback.
+
+`tests/trace.py` parses file and stdout output, checks stack order, gas,
+depth, memory, precompiles and fusion counts, and compares logical steps
+with profile totals even on stack underflow. The timed pass uses the ordinary
+VM. The instrumented pass counts one dispatch per Tier 0 opcode or Tier 1
+schedule item, including block headers and links. Promotions count entries
+into compiled execution. Compilation time covers region generation during
+the measured replay. A separate Tier 0 pass supplies opcode and trigram
+counts. Rankings show up to 20 entries. [Tracing examples](README.md#tracing)
+
+### 45-workload results
+
+The median of the 45 Zig/C ratios was **1.080× warm** (29 wins) and
+**1.144× cold** (27 wins), using three warmups and 15 samples per mode.
+Selected medians in nanoseconds follow. The two math contracts and warm
+hash loop still took longer in C than in Zig in this job.
+
+| Workload | Warm Zig | Warm C | Cold Zig | Cold C |
+| --- | ---: | ---: | ---: | ---: |
+| curve_tricrypto2 | 23,080 | 36,920 | 84,190 | 91,350 |
+| uniswap_v3_pool | 8,220 | 12,080 | 18,720 | 24,810 |
+| hash_10k | 3,551,313 | 3,882,143 | 4,605,464 | 4,267,214 |
+| loop_storage | 29,730 | 24,220 | 57,870 | 25,709 |
+| loop_transient_storage | 91,020 | 42,100 | 100,870 | 38,840 |
+| onchain_lm_v2 | 185,914,329 | 181,127,724 | 208,811,318 | 179,045,413 |
+
+### What the profiles showed
+
+Job `7359bb6f2d2ef0c6547104e9` profiled the warm workloads separately.
+`onchain_lm_v2` executed 133,832,441 logical opcodes in 74,975,355
+dispatches. The indexed load fusion ran 6,640,047 times and the paired DUP
+with LT and static JUMPI ran 3,529,278 times. The raw stream contained
+3,208,800 MLOAD/PUSH1/SAR sequences, many overlapping indexed loads.
+
+`curve_tricrypto2` executed 311 DIV instructions and `uniswap_v3_pool`
+executed 75. Neither placed MULMOD in its 20 most common opcodes. These
+counts do not establish how much time each opcode took. The earlier guess
+that GMP explained both gaps remains unproven.
+
+### Reproduction
+
+```sh
+NEED_BENCH=1 NEED_HILLCLIMB=1 ./scripts/cf_run.sh '
+  cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+  ninja -C build
+  ./build/guillotine_c_tests
+  python3 tests/trace.py
+  SAMPLES=15 WARMUP=3 python3 scripts/compare.py
+  cp build/guillotine-c-bench /tmp/bins/
+  cd /tmp/hillclimb
+  python3 -u runner/hillclimb.py --engines guillotine,guillotine-c --tier full --modes warm,cold
+'
+```
+
+---
+
+## Historical report before the cross-language sprint
+
+The remaining sections preserve the earlier comparison against C `271aba8`.
+The historical timing tables use **C time divided by Zig time**.
+
+### Correctness
 
 Cloudflare Containers, four vCPUs, AMD EPYC, Clang 19.1.7, Linux x86-64.
 Release builds use `-O3 -march=native -flto=thin` and LLD 19.
@@ -23,7 +122,7 @@ Unit checks include 50,000 deterministic division and remainder comparisons
 against GMP, a Tier 0 to Tier 1 switch in the middle of a loop with exact gas,
 and jump targets inside PUSH data in both tiers.
 
-## Result
+### Result
 
 Median of the 45 per-workload time ratios, C time divided by Zig time. Below
 1.00 means C is faster.
@@ -48,7 +147,7 @@ warm and 2.73× cold, and the original report measured 2.30× and 3.38×. The
 baseline allocates and frees its arena inside the timed region, so its ratio
 moves with the host's page-fault cost. Compare columns within one job only.
 
-## Method
+### Method
 
 The job ran
 `BASELINE=/tmp/base/guillotine-c-bench SAMPLES=15 WARMUP=3 python3 scripts/compare.py`
@@ -75,7 +174,7 @@ here because it affects what the numbers mean.
 - **Code hashes** are computed during world setup, outside the timer. A state
   database stores each account's code hash, so `EXTCODEHASH` is a lookup.
 
-## What changed
+### What changed
 
 | Change | Where | Workloads it moved most |
 | --- | --- | --- |
@@ -94,7 +193,7 @@ here because it affects what the numbers mean.
 
 [PERF_REVIEW.md](PERF_REVIEW.md) holds the diagnosis behind each row.
 
-## Where C is still behind
+### Where C is still behind
 
 Workloads at 1.15× Zig's warm time or worse in the final job. No profiler runs
 in the container (`perf` is unavailable), so the last column separates what
@@ -114,7 +213,7 @@ the code shows from what is a guess.
 | univ2_router | 1.17× | Not profiled. 1.6 µs workload, within run-to-run noise. |
 | entry_point_v0_7 | 1.16× | Not profiled. |
 
-## Measurements
+### Measurements
 
 Medians in nanoseconds from job `a7a687535f9589ed07231d13`. "Old" is baseline C
 `271aba8`, "New" is this revision. Gas is identical across all three binaries

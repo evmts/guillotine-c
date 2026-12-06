@@ -1,16 +1,16 @@
-// Private to the instrumented translation unit. A span records the original
-// bytecode covered by one item, including JUMPDEST folded into a block header.
+// Private to the instrumented translation unit.
 #include "trace.h"
 #include <inttypes.h>
 #include <time.h>
 typedef struct {
-  uint16_t pc, count;
-} Span;
-typedef struct {
   FILE *steps;
-  uint64_t total, dispatches, tier1, promotions, blocks, compile_ns, proofs;
+  bool raw, dispatch;
+  uint32_t recent;
+  uint64_t total, dispatches, tier0, promotions, blocks, compile_ns, proofs;
   uint64_t ops[256], fusions[H_COUNT], pre[257];
   uint64_t *triples;
+  uint32_t *keys;
+  unsigned used, capacity;
 } Trace;
 static Trace trace;
 static uint64_t clock_ns(void) {
@@ -199,10 +199,19 @@ static const char *const fusion[H_COUNT] = {
     [H_DUP_DUP_GT_JUMPI] = "DUP_DUP_GT_PUSH_JUMPI",
     [H_DUP_DUP_EQ_JUMPI] = "DUP_DUP_EQ_PUSH_JUMPI",
     [H_PUSH_SWAP1_DIV] = "PUSH_SWAP1_DIV",
+    [H_SWAP1_POP] = "SWAP1_POP",
+    [H_COUNTDOWN] = "SWAP_PUSH_SWAP1_SUB_DUP1_SWAP_SWAP1_PUSH_JUMPI",
+    [H_DUP_SHIFT_XOR] = "DUP1_PUSH_SHIFT_XOR",
+    [H_WIDE_ADD] = "PUSH_WIDE_ADD",
+    [H_WIDE_AND] = "PUSH_WIDE_AND",
+    [H_WIDE_OR] = "PUSH_WIDE_OR",
+    [H_WIDE_XOR] = "PUSH_WIDE_XOR",
+    [H_DUP_ISZERO_JUMPI] = "DUP_ISZERO_PUSH_JUMPI",
     [H_MUL_ADD] = "MUL_ADD"};
 void trace_start(FILE *steps) {
   trace = (Trace){.steps = steps};
   if (!steps) {
+    trace.dispatch = true;
     trace.triples = calloc(1u << 24, sizeof(uint64_t));
     if (!trace.triples)
       abort();
@@ -230,32 +239,33 @@ static void trace_step(size_t pc, B op, Gas gas, int cost, int depth,
   fprintf(f, "],\"memSize\":%zu,\"refund\":%" PRId64 ",\"tier\":0}\n", size,
           refund);
 }
-// History belongs to a frame. Child calls neither inherit nor erase it.
-static void record_op(uint32_t *history, B op) {
-  trace.ops[op]++;
-  trace.total++;
-  uint32_t key = ((*history << 8) | op) & 0xffffff;
-  if (*history >= 0x10000)
-    trace.triples[key]++;
-  *history = key | ((*history >= 0x100) ? 0x10000 : 0x100);
+// A separate raw pass counts every logical opcode, even if a scheduled
+// block fails its up-front gas or stack check before reaching that opcode.
+void trace_raw(void) {
+  trace.dispatch = false;
+  trace.raw = true;
 }
-static void record_item(Bytes code, Span span, int h, uint32_t *history) {
-  trace.dispatches++;
-  if (span.count > 1)
-    trace.fusions[h]++;
-  trace.tier1 += span.count;
-  size_t pc = span.pc;
-  for (unsigned i = 0; i < span.count; i++) {
-    B op = code.p[pc++];
-    record_op(history, op);
-    if (op >= 0x60 && op <= 0x7f)
-      pc += op - 0x5f;
+static void record_op(B op) {
+  trace.ops[op]++;
+  trace.recent = ((trace.recent << 8) | op) & 0xffffff;
+  // Only visit the populated counters at output time. The sparse calloc
+  // need never fault in pages for trigrams absent from this transaction.
+  if (trace.total++ >= 2 && !trace.triples[trace.recent]++) {
+    if (trace.used == trace.capacity) {
+      trace.capacity = trace.capacity ? trace.capacity * 2 : 256;
+      trace.keys = realloc(trace.keys, trace.capacity * sizeof(*trace.keys));
+      if (!trace.keys)
+        abort();
+    }
+    trace.keys[trace.used++] = trace.recent;
   }
 }
 static void ranking(FILE *f, const uint64_t *counts, unsigned n) {
   enum { LIMIT = 20 };
   unsigned top[LIMIT], used = 0;
-  for (unsigned i = 0; i < n; i++) {
+  unsigned size = counts == trace.triples ? trace.used : n;
+  for (unsigned k = 0; k < size; k++) {
+    unsigned i = counts == trace.triples ? trace.keys[k] : k;
     if (!counts[i])
       continue;
     unsigned j = used;
@@ -303,8 +313,8 @@ void trace_finish(FILE *f, const char *name, const char *mode, Result r,
     FIELD(wall_ns, wall);
     FIELD(total_evm_ops, trace.total);
     FIELD(total_dispatches, trace.dispatches);
-    FIELD(tier0_ops, trace.total - trace.tier1);
-    FIELD(tier1_ops, trace.tier1);
+    FIELD(tier0_ops, trace.tier0);
+    FIELD(tier1_ops, trace.total - trace.tier0);
     FIELD(tier_promotions, trace.promotions);
     FIELD(blocks_compiled, trace.blocks);
     FIELD(compile_ns, trace.compile_ns);
@@ -319,7 +329,7 @@ void trace_finish(FILE *f, const char *name, const char *mode, Result r,
     FIELD(create_count, o[0xf0] + o[0xf5]);
     FIELD(log_count, o[0xa0] + o[0xa1] + o[0xa2] + o[0xa3] + o[0xa4]);
     fputs(",\"precompile_calls\":{", f);
-    for (int i = 1; i <= 257 - 1; i++)
+    for (int i = 1; i <= 256; i++)
       if (i <= 17 || i == 256)
         fprintf(f, "%s\"0x%02x\":%" PRIu64, i == 1 ? "" : ",", i, trace.pre[i]);
     fputs("},\"top_opcodes\":", f);
@@ -328,6 +338,7 @@ void trace_finish(FILE *f, const char *name, const char *mode, Result r,
     ranking(f, trace.fusions, H_COUNT);
     fputs(",\"top_trigrams\":", f);
     ranking(f, trace.triples, 1u << 24);
+    free(trace.keys);
     free(trace.triples);
   }
 #undef FIELD

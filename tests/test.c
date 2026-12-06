@@ -40,6 +40,13 @@ static void divisions(void) {
     t[4] = mpn_add_n(t, a.limbs, y.limbs, 4);
     mpn_tdiv_qr(quotient, r.limbs, 0, t, 5, b.limbs, n);
     assert(modular(a.x, y.x, b.x, false) == r.x);
+    // Exercise every normalization shift in the four-digit product path.
+    unsigned shift = i % 64;
+    b.x = (b.x | ((U)1 << 255)) >> shift;
+    a.x >>= shift + 1;
+    mpn_mul_n(t, a.limbs, y.limbs, 4);
+    mpn_tdiv_qr(quotient, r.limbs, 0, t, 8, b.limbs, 4);
+    assert(modular(a.x, y.x, b.x, true) == r.x);
   }
 }
 int main(void) {
@@ -116,6 +123,21 @@ int main(void) {
   assert(root != state_root(&w));
   revert(&w, mark);
   assert(root == state_root(&w));
+  // Evict memo lines and resize both tables while the journal holds pointers.
+  mark = w.undo;
+  SAVE(&w, s->transient);
+  s->transient = 42;
+  for (int k = 0; k < 1000; k++) {
+    slot(&w, a, k)->v = k;
+    slot(&w, bad, k)->v = 1000 - k;
+  }
+  for (int k = 999; k >= 0; k--) {
+    assert(slot(&w, a, k)->v == (U)k);
+    assert(slot(&w, bad, k)->v == (U)(1000 - k));
+  }
+  assert(slot(&w, a, 17) == s && s->transient == 42);
+  revert(&w, mark);
+  assert(!slot(&w, a, 17)->transient);
   for (int id = 1; id <= 17; id++) {
     Result r = precompile(&w, id, (Bytes){0}, 100000);
     assert(r.status == (id <= 8));

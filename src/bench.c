@@ -81,10 +81,14 @@ static Result prime(World *cache, J *root, Gas limit, bool cold,
   // Warm runs keep schedules across samples. Give every contract the
   // transaction ran a schedule, then repeat the transaction untimed until
   // each region it executes has reached the compile threshold.
+#ifdef FORCE_TIER0
+  (void)compile;
+#else
   for (int j = 0; j < 1024; j++)
     for (Account *a = cache->accounts[j]; a; a = a->next)
       if (a->heat && !a->schedule)
         a->schedule = compile(&cache->arena, a->code, cache->fork);
+#endif
   for (int i = 0; !cold && i < HOT_VISITS; i++) {
     World world = {0};
     Frame frame = setup(&world, root, cache);
@@ -104,8 +108,7 @@ static int run_trace(FILE *out, J *root, const char *mode, bool cold,
   uint64_t wall = 0;
   Result timed = {0};
   if (profile) {
-    if (!cold)
-      prime(&cache, root, limit, false, call, compile_code);
+    prime(&cache, root, limit, cold, call, compile_code);
     Frame f = setup(&world, root, cold ? NULL : &cache);
     uint64_t start = now();
     timed = call(&world, f, limit);
@@ -119,10 +122,17 @@ static int run_trace(FILE *out, J *root, const char *mode, bool cold,
   trace_start(profile ? NULL : out);
   Result r = observed(&replay, f, limit);
   int rc = 0;
-  if (profile && !same_result(timed, r)) {
-    fprintf(stderr, "inconsistent profile execution\n");
-    rc = 1;
+  World raw = {0};
+  if (profile) {
+    trace_raw();
+    Frame plain = setup(&raw, root, NULL);
+    Result logical = observed(&raw, plain, limit);
+    if (!same_result(logical, r) || !same_result(timed, r)) {
+      fprintf(stderr, "inconsistent profile execution\n");
+      rc = 1;
+    }
   }
+  clear(&raw.arena);
   char *name = yyjson_val_write(get(root, "name"), 0, NULL);
   if (!name)
     abort();
