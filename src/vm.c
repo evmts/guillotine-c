@@ -15,7 +15,7 @@ static int cost(B op) {
   switch (op) {
   case 1:
   case 3:
-  case 0x10 ... 0x1e:
+  case 0x10 ... 0x1d:
   case 0x35:
   case 0x37:
   case 0x39:
@@ -27,6 +27,7 @@ static int cost(B op) {
   case 2:
   case 4 ... 7:
   case 11:
+  case 0x1e:
   case 0x47:
     return 5;
   case 8:
@@ -69,7 +70,7 @@ static bool binary(int op) {
   return (op >= 1 && op <= 7) || (op >= 16 && op <= 20) ||
          (op >= 22 && op <= 24) || (op >= 26 && op <= 29);
 }
-static Schedule *analyze(Arena *a, Bytes code, int fork) {
+Schedule *compile_code(Arena *a, Bytes code, int fork) {
   Schedule *s = alloc(a, sizeof(*s));
   s->items = alloc(a, (code.n + 1) * sizeof(DispatchItem));
   s->map = alloc(a, (code.n + 1) * 4);
@@ -173,7 +174,7 @@ static void touch(World *w, Account *a) {
 Result invoke(World *w, Frame f, U target, int op) {
   bool create = op == 240 || op == 245;
   Account *a = f.self, *from = account(w, f.caller);
-  if (f.depth >= 1024 || (op != 244 && from->balance < f.value))
+  if (f.depth > 1024 || (op != 244 && from->balance < f.value))
     return (Result){0, f.gas, {0}};
   Undo *mark = w->undo;
   Gas refund = w->refund;
@@ -215,7 +216,7 @@ Result invoke(World *w, Frame f, U target, int op) {
           t->schedule = (Schedule *)1;
         } else {
           if (t->schedule == (Schedule *)1)
-            t->schedule = analyze(&w->arena, f.code, w->fork);
+            t->schedule = compile_code(&w->arena, f.code, w->fork);
           f.schedule = t->schedule;
         }
       }
@@ -799,8 +800,8 @@ Result execute(World *w, Frame f) {
       MEM(a, b);
       CHARGE(WORDS(b) * ((h >= Shanghai ? 2 : 0) + (op == 245 ? 6 : 0)));
       ret = (Bytes){0};
-      if (self->balance < v || f.depth >= 1023 ||
-          (h >= London && self->nonce >= UINT64_MAX)) {
+      if (self->balance < v || f.depth >= 1024 ||
+          self->nonce >= UINT64_MAX) {
         PUSH(0);
         break;
       }

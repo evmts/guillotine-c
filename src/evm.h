@@ -109,3 +109,4 @@ U create_address(U, U);
 Bytes rlp(Arena *, Bytes, bool);
 Bytes integer(Arena *, U);
 Bytes concat(Arena *, Bytes *, size_t);
+Schedule *compile_code(Arena *, Bytes, int);

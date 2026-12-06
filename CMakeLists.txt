@@ -10,3 +10,5 @@ target_link_libraries(evm PUBLIC ckzg blst secp256k1 mcl yyjson crypto gmp stdc+
 add_executable(guillotine_c_tests tests/test.c)
 target_compile_options(guillotine_c_tests PRIVATE -UNDEBUG)
 target_link_libraries(guillotine_c_tests evm)
+add_executable(guillotine-c-eest src/eest.c)
+target_link_libraries(guillotine-c-eest evm)

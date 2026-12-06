@@ -65,8 +65,8 @@ static Result modexp(World *w, Bytes in, Gas gas, B *buf) {
   int h = w->fork;
   if (h >= Osaka && (b > 1024 || e > 1024 || m > 1024))
     return BAD;
-  if (!b && !m) {
-    PAY(h >= Osaka ? 500 : h >= Berlin ? 200 : 0);
+  if (h < Osaka && !b && !m) {
+    PAY(h >= Berlin ? 200 : 0);
     return OUT(NULL, 0);
   }
   if ((b | e | m) > UINT32_MAX)
