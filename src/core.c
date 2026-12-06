@@ -107,27 +107,29 @@ int clz(U x) {
       return (3 - i) * 64 + __builtin_clzll(t.limbs[i]);
   return 256;
 }
-typedef unsigned __int128 Wide;
-U divide_wide(U x, U y, bool rem) {
-  if (!y)
-    return 0;
-  if ((x | y) <= UINT64_MAX)
-    return rem ? (uint64_t)x % (uint64_t)y : (uint64_t)x / (uint64_t)y;
-  if (x < y)
-    return rem ? x : 0;
-  uint256_t a = {x}, b = {y}, q = {0}, r = {0};
-  int n = 4 - clz(y) / 64, m = 4 - clz(x) / 64;
+// A quotient is requested only for 256-bit inputs. Modular reduction
+// uses the same normalized division with up to eight dividend limbs.
+static U reduce_limbs(const uint64_t *a, int m, U y, bool rem) {
+  uint256_t b = {y}, q = {0}, r = {0};
+  int n = 4 - clz(y) / 64;
+  if (m < n) {
+    memcpy(r.limbs, a, m * sizeof(*a));
+    return rem ? r.x : 0;
+  }
   if (n == 1) {
     uint64_t carry = 0;
-    for (int j = m - 1; j >= 0; j--)
-      q.limbs[j] = div128(carry, a.limbs[j], b.limbs[0], &carry);
+    for (int j = m - 1; j >= 0; --j) {
+      uint64_t digit = div128(carry, a[j], (uint64_t)y, &carry);
+      if (!rem)
+        q.limbs[j] = digit;
+    }
     return rem ? carry : q.x;
   }
   // Knuth D. Normalize so the high divisor limb is at least 2^63.
   unsigned shift = __builtin_clzll(b.limbs[n - 1]);
-  uint64_t u[5] = {0}, v[4] = {0};
+  uint64_t u[9] = {0}, v[4] = {0};
   for (int i = 0; i < m; i++) {
-    Wide t = (Wide)a.limbs[i] << shift;
+    Wide t = (Wide)a[i] << shift;
     u[i] |= (uint64_t)t;
     u[i + 1] = t >> 64;
   }
@@ -162,10 +164,21 @@ U divide_wide(U x, U y, bool rem) {
         carry = sum >> 64;
       }
     }
-    q.limbs[j] = digit;
+    if (!rem)
+      q.limbs[j] = digit;
   }
   memcpy(r.limbs, u, sizeof(r.limbs[0]) * n);
   return rem ? r.x >> shift : q.x;
+}
+U divide_wide(U x, U y, bool rem) {
+  if (!y)
+    return 0;
+  if ((x | y) <= UINT64_MAX)
+    return rem ? (uint64_t)x % (uint64_t)y : (uint64_t)x / (uint64_t)y;
+  if (x < y)
+    return rem ? x : 0;
+  uint256_t a = {x};
+  return reduce_limbs(a.limbs, 4 - clz(x) / 64, y, rem);
 }
 U modular_wide(U x, U y, U m, bool mul) {
   if (!m)
@@ -174,14 +187,31 @@ U modular_wide(U x, U y, U m, bool mul) {
     unsigned __int128 a = (uint64_t)x;
     return (mul ? a * (uint64_t)y : a + (uint64_t)y) % (uint64_t)m;
   }
-  uint256_t a = {x}, b = {y}, d = {m}, r = {0};
-  mp_limb_t t[8] = {0}, q[8];
-  if (mul)
-    mpn_mul_n(t, a.limbs, b.limbs, 4);
-  else
-    t[4] = mpn_add_n(t, a.limbs, b.limbs, 4);
-  mpn_tdiv_qr(q, r.limbs, 0, t, 8, d.limbs, 4 - clz(m) / 64);
-  return r.x;
+  uint256_t a = {x}, b = {y};
+  uint64_t t[8] = {0};
+  if (mul) {
+    if (!x || !y)
+      return 0;
+    for (int i = 0; i < 4; i++) {
+      uint64_t carry = 0;
+      for (int j = 0; j < 4; j++) {
+        Wide p = (Wide)a.limbs[i] * b.limbs[j] + t[i + j] + carry;
+        t[i + j] = p;
+        carry = p >> 64;
+      }
+      t[i + 4] = carry;
+    }
+  } else {
+    U sum = x + y;
+    if (x < m && y < m)
+      return sum < x || sum >= m ? sum - m : sum;
+    memcpy(t, &sum, sizeof(sum));
+    t[4] = sum < x;
+  }
+  int n = mul ? 8 : 5;
+  while (n && !t[n - 1])
+    --n;
+  return reduce_limbs(t, n, m, true);
 }
 static int digit(char c) {
   if (c >= '0' && c <= '9')
@@ -223,8 +253,34 @@ void printhex(Bytes b) {
   for (size_t i = 0; i < b.n; i++)
     printf("%02x", b.p[i]);
 }
-#define ROT(x, k) (((x) << (k)) | ((x) >> (64 - (k))))
-// Keccak-f[1600] with theta, rho-pi and chi unrolled over 25 scalars.
+// Form one chi row at a time, accumulating the next theta parities.
+static inline __attribute__((always_inline)) void
+round_keccak(const uint64_t *restrict in, uint64_t *restrict out, uint64_t c[5],
+             uint64_t rc) {
+  uint64_t d[5];
+  for (int i = 0; i < 5; i++)
+    d[i] = c[(i + 4) % 5] ^ __builtin_rotateleft64(c[(i + 1) % 5], 1);
+  memset(c, 0, 5 * sizeof(*c));
+#define L(i, k) __builtin_rotateleft64(in[i] ^ d[(i) % 5], k)
+#define ROW(y, a, b, e, f, g)                                                  \
+  do {                                                                         \
+    uint64_t row[5] = {a, b, e, f, g};                                         \
+    for (int x = 0; x < 5; x++) {                                              \
+      uint64_t v = row[x] ^ (~row[(x + 1) % 5] & row[(x + 2) % 5]);            \
+      if ((y) == 0 && !x)                                                      \
+        v ^= rc;                                                               \
+      out[5 * (y) + x] = v;                                                    \
+      c[x] ^= v;                                                               \
+    }                                                                          \
+  } while (0)
+  ROW(0, L(0, 0), L(6, 44), L(12, 43), L(18, 21), L(24, 14));
+  ROW(1, L(3, 28), L(9, 20), L(10, 3), L(16, 45), L(22, 61));
+  ROW(2, L(1, 1), L(7, 6), L(13, 25), L(19, 8), L(20, 18));
+  ROW(3, L(4, 27), L(5, 36), L(11, 10), L(17, 15), L(23, 56));
+  ROW(4, L(2, 62), L(8, 55), L(14, 39), L(15, 41), L(21, 2));
+#undef ROW
+#undef L
+}
 static void permute(uint64_t *state) {
   static const uint64_t rc[24] = {
       0x0000000000000001, 0x0000000000008082, 0x800000000000808a,
@@ -235,77 +291,35 @@ static void permute(uint64_t *state) {
       0x8000000000008003, 0x8000000000008002, 0x8000000000000080,
       0x000000000000800a, 0x800000008000000a, 0x8000000080008081,
       0x8000000000008080, 0x0000000080000001, 0x8000000080008008};
-  uint64_t s[25], c0, c1, c2, c3, c4, t;
-  memcpy(s, state, sizeof(s));
-#define THETA(i, x)                                                            \
-  t = x;                                                                       \
-  s[i] ^= t;                                                                   \
-  s[i + 5] ^= t;                                                               \
-  s[i + 10] ^= t;                                                              \
-  s[i + 15] ^= t;                                                              \
-  s[i + 20] ^= t
-#define CHI(j)                                                                 \
-  c0 = s[j];                                                                   \
-  c1 = s[j + 1];                                                               \
-  c2 = s[j + 2];                                                               \
-  c3 = s[j + 3];                                                               \
-  c4 = s[j + 4];                                                               \
-  s[j] = c0 ^ (~c1 & c2);                                                      \
-  s[j + 1] = c1 ^ (~c2 & c3);                                                  \
-  s[j + 2] = c2 ^ (~c3 & c4);                                                  \
-  s[j + 3] = c3 ^ (~c4 & c0);                                                  \
-  s[j + 4] = c4 ^ (~c0 & c1)
-  for (int r = 0; r < 24; r++) {
-    c0 = s[0] ^ s[5] ^ s[10] ^ s[15] ^ s[20];
-    c1 = s[1] ^ s[6] ^ s[11] ^ s[16] ^ s[21];
-    c2 = s[2] ^ s[7] ^ s[12] ^ s[17] ^ s[22];
-    c3 = s[3] ^ s[8] ^ s[13] ^ s[18] ^ s[23];
-    c4 = s[4] ^ s[9] ^ s[14] ^ s[19] ^ s[24];
-    THETA(0, c4 ^ ROT(c1, 1));
-    THETA(1, c0 ^ ROT(c2, 1));
-    THETA(2, c1 ^ ROT(c3, 1));
-    THETA(3, c2 ^ ROT(c4, 1));
-    THETA(4, c3 ^ ROT(c0, 1));
-    t = s[1];
-    s[1] = ROT(s[6], 44);
-    s[6] = ROT(s[9], 20);
-    s[9] = ROT(s[22], 61);
-    s[22] = ROT(s[14], 39);
-    s[14] = ROT(s[20], 18);
-    s[20] = ROT(s[2], 62);
-    s[2] = ROT(s[12], 43);
-    s[12] = ROT(s[13], 25);
-    s[13] = ROT(s[19], 8);
-    s[19] = ROT(s[23], 56);
-    s[23] = ROT(s[15], 41);
-    s[15] = ROT(s[4], 27);
-    s[4] = ROT(s[24], 14);
-    s[24] = ROT(s[21], 2);
-    s[21] = ROT(s[8], 55);
-    s[8] = ROT(s[16], 45);
-    s[16] = ROT(s[5], 36);
-    s[5] = ROT(s[3], 28);
-    s[3] = ROT(s[18], 21);
-    s[18] = ROT(s[17], 15);
-    s[17] = ROT(s[11], 10);
-    s[11] = ROT(s[7], 6);
-    s[7] = ROT(s[10], 3);
-    s[10] = ROT(t, 1);
-    CHI(0);
-    CHI(5);
-    CHI(10);
-    CHI(15);
-    CHI(20);
-    s[0] ^= rc[r];
+  uint64_t tmp[25], c[5];
+  for (int i = 0; i < 5; i++)
+    c[i] =
+        state[i] ^ state[i + 5] ^ state[i + 10] ^ state[i + 15] ^ state[i + 20];
+  for (int r = 0; r < 24; r += 2) {
+    round_keccak(state, tmp, c, rc[r]);
+    round_keccak(tmp, state, c, rc[r + 1]);
   }
-#undef THETA
-#undef CHI
-  memcpy(state, s, sizeof(s));
 }
 U keccak(const void *data, size_t n) {
+  if (!n)
+    return (uint256_t){.limbs = {0x7bfad8045d85a470ULL, 0xe500b653ca82273bULL,
+                                 0x927e7db2dcc703c0ULL, 0xc5d2460186f7233cULL}}
+        .x;
   uint64_t s[25] = {0};
   B *b = (B *)s;
   const B *p = data;
+  if (n < 136) {
+    if (n == 32)
+      memcpy(s, p, 32);
+    else if (n == 64)
+      memcpy(s, p, 64);
+    else
+      memcpy(s, p, n);
+    b[n] = 1;
+    b[135] |= 128;
+    permute(s);
+    return load(b, 32);
+  }
   while (n >= 136) {
     for (int i = 0; i < 17; i++) {
       uint64_t lane;
@@ -339,8 +353,7 @@ Account *account(World *w, U addr) {
   *a = (Account){.addr = addr, .next = *p};
   return *p = a;
 }
-// Robin Hood probing moves pointers only. Journal entries keep stable slot
-// addresses.
+// Rehash pointers only. Journal and memo entries keep stable slot addresses.
 static void insert(Account *a, Slot *s) {
   size_t mask = a->cap - 1, i = hash(s->k) & mask, distance = 0;
   while (a->table[i]) {
@@ -356,9 +369,11 @@ static void insert(Account *a, Slot *s) {
   }
   a->table[i] = s;
 }
-Slot *slot(World *w, Account *a, U k) {
+Slot *slot_lookup(World *w, Account *a, U k) {
+  size_t i = 0;
   if (a->cap) {
-    size_t mask = a->cap - 1, i = hash(k) & mask;
+    size_t mask = a->cap - 1;
+    i = hash(k) & mask;
     while (a->table[i]) {
       Slot *s = a->table[i];
       if (s->k == k)
@@ -375,10 +390,13 @@ Slot *slot(World *w, Account *a, U k) {
     for (size_t i = 0; i < n; i++)
       if (old[i])
         insert(a, old[i]);
+    i = hash(k) & (a->cap - 1);
+    while (a->table[i])
+      i = (i + 1) & (a->cap - 1);
   }
   Slot *s = alloc(&w->arena, sizeof(Slot));
   *s = (Slot){.k = k};
-  insert(a, s);
+  a->table[i] = s;
   a->count++;
   return s;
 }

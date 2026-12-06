@@ -68,8 +68,62 @@ static inline uint64_t div128(uint64_t hi, uint64_t lo, uint64_t d,
   return (uint64_t)(pair / d);
 #endif
 }
-// Divisors that fit one limb skip the multi-limb routine: one hardware
-// division when the dividend also fits, otherwise one per dividend limb.
+typedef unsigned __int128 Wide;
+// Sum each product column in halves so even the middle carry fits in Wide.
+static inline U multiply(U x, U y) {
+  if ((x | y) <= UINT64_MAX)
+    return (Wide)(uint64_t)x * (uint64_t)y;
+  uint256_t a = {x}, b = {y};
+#define P(i, j) ((Wide)a.limbs[i] * b.limbs[j])
+  Wide p00 = P(0, 0), p01 = P(0, 1), p10 = P(1, 0), p02 = P(0, 2),
+       p11 = P(1, 1), p20 = P(2, 0);
+  Wide c1 = (p00 >> 64) + (uint64_t)p01 + (uint64_t)p10;
+  Wide c2 = (c1 >> 64) + (p01 >> 64) + (p10 >> 64) + (uint64_t)p02 +
+            (uint64_t)p11 + (uint64_t)p20;
+  uint64_t high = (c2 >> 64) + (p02 >> 64) + (p11 >> 64) + (p20 >> 64) +
+                  P(0, 3) + P(1, 2) + P(2, 1) + P(3, 0);
+#undef P
+  return (uint256_t){.limbs = {(uint64_t)p00, (uint64_t)c1, (uint64_t)c2, high}}
+      .x;
+}
+typedef struct {
+  uint64_t d, inverse;
+  unsigned shift;
+} Divisor;
+static inline Divisor divisor(uint64_t d) {
+  unsigned shift = __builtin_clzll(d);
+  d <<= shift;
+  uint64_t unused;
+  return (Divisor){d, div128(~d, UINT64_MAX, d, &unused), shift};
+}
+// Möller–Granlund division. Normalize adjacent limbs, estimate each digit
+// with the reciprocal, then correct against the low half of the estimate.
+static inline U divide_prepared(U x, Divisor v, bool rem) {
+  uint256_t a = {x}, q = {0};
+  int i = 3;
+  while (i && !a.limbs[i])
+    --i;
+  unsigned s = v.shift;
+  uint64_t r = s ? a.limbs[i] >> (64 - s) : 0;
+  for (; i >= 0; --i) {
+    uint64_t lo = a.limbs[i] << s;
+    if (s && i)
+      lo |= a.limbs[i - 1] >> (64 - s);
+    Wide est = (Wide)v.inverse * r + (((Wide)r << 64) | lo);
+    uint64_t digit = (est >> 64) + 1;
+    r = lo - digit * v.d;
+    if (r > (uint64_t)est) {
+      --digit;
+      r += v.d;
+    }
+    if (r >= v.d) {
+      ++digit;
+      r -= v.d;
+    }
+    q.limbs[i] = digit;
+  }
+  return rem ? r >> s : q.x;
+}
 static inline U divide(U x, U y, bool rem) {
   if (y > UINT64_MAX)
     return divide_wide(x, y, rem);
@@ -78,8 +132,10 @@ static inline U divide(U x, U y, bool rem) {
     return 0;
   if (x <= UINT64_MAX)
     return rem ? (uint64_t)x % d : (uint64_t)x / d;
-  uint256_t a = {x}, q;
-  for (int j = 3; j >= 0; j--)
+  if (x >> 128)
+    return divide_prepared(x, divisor(d), rem);
+  uint256_t a = {x}, q = {0};
+  for (int j = 1; j >= 0; j--)
     q.limbs[j] = div128(r, a.limbs[j], d, &r);
   return rem ? r : q.x;
 }
@@ -120,6 +176,10 @@ typedef struct {
 typedef struct {
   Arena arena;
   Account *accounts[1024];
+  struct {
+    Account *owner;
+    Slot *entry;
+  } memo[64];
   Undo *journal;
   size_t undo, journal_capacity, log_capacity;
   struct Scratch *spare;
@@ -133,7 +193,20 @@ typedef struct {
   Bytes logs;
 } World;
 Account *account(World *, U);
-Slot *slot(World *, Account *, U);
+Slot *slot_lookup(World *, Account *, U);
+static inline Slot *slot(World *w, Account *a, U key) {
+  uint256_t k = {key};
+  uint64_t mix = k.limbs[0] ^ __builtin_rotateleft64(k.limbs[1], 17) ^
+                 __builtin_rotateleft64(k.limbs[2], 31) ^
+                 __builtin_rotateleft64(k.limbs[3], 47) ^ (uint64_t)a->addr;
+  size_t line = (mix * 0x9e3779b97f4a7c15ULL) >> 58;
+  Slot *s = w->memo[line].entry;
+  if (w->memo[line].owner == a && s->k == key)
+    return s;
+  s = slot_lookup(w, a, key);
+  w->memo[line].owner = a;
+  return w->memo[line].entry = s;
+}
 U code_hash(Account *);
 void journal_grow(World *);
 static inline void save(World *w, void *p, size_t n) {

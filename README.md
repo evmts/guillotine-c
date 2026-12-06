@@ -1,5 +1,7 @@
 # Guillotine C
 
+> **Guillotine C passes 100% of the official Ethereum state tests** (66,652/66,652 EEST v21.0.3, Frontier–Osaka). Its primary purpose is to serve as a cross-language testbed for improving the [official Zig Guillotine EVM](https://github.com/evmts/guillotine). Everyone is welcome to fork it.
+
 A two-tier Ethereum Virtual Machine interpreter written in C. The Cloudflare
 test target covers Frontier through Osaka. The interpreter, transaction runner,
 Keccak, RLP and Merkle Patricia trie are implemented here. Cryptographic

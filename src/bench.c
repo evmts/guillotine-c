@@ -1,4 +1,5 @@
 #include "json.h"
+#include "trace.h"
 #include <errno.h>
 #include <time.h>
 static uint64_t now(void) {
@@ -49,10 +50,7 @@ static Frame setup(World *w, J *root, World *cache) {
                  .value = NUM(tx, "value"),
                  .gas = gas};
 }
-static Result call(World *w, Frame f, Gas limit) {
-  if (f.gas < 0)
-    return (Result){0};
-  Result r = invoke(w, f, f.self->addr, 241);
+static Result settle(World *w, Frame f, Gas limit, Result r) {
   Gas used = limit - r.gas;
   used -= MIN(w->refund, used / 5);
   if (w->fork >= Prague) {
@@ -65,7 +63,80 @@ static Result call(World *w, Frame f, Gas limit) {
   r.gas = limit - used;
   return r;
 }
+static Result call(World *w, Frame f, Gas limit) {
+  if (f.gas < 0)
+    return (Result){0};
+  return settle(w, f, limit, invoke(w, f, f.self->addr, 241));
+}
+static Result observed(World *w, Frame f, Gas limit) {
+  if (f.gas < 0)
+    return (Result){0};
+  return settle(w, f, limit, traced_invoke(w, f, f.self->addr, 241));
+}
+static Result prime(World *cache, J *root, Gas limit, bool cold,
+                    Result (*call)(World *, Frame, Gas),
+                    Schedule *(*compile)(Arena *, Bytes, int)) {
+  Frame f = setup(cache, root, NULL);
+  Result ref = call(cache, f, limit);
+  // Warm runs keep schedules across samples. Give every contract the
+  // transaction ran a schedule, then repeat the transaction untimed until
+  // each region it executes has reached the compile threshold.
+  for (int j = 0; j < 1024; j++)
+    for (Account *a = cache->accounts[j]; a; a = a->next)
+      if (a->heat && !a->schedule)
+        a->schedule = compile(&cache->arena, a->code, cache->fork);
+  for (int i = 0; !cold && i < HOT_VISITS; i++) {
+    World world = {0};
+    Frame frame = setup(&world, root, cache);
+    call(&world, frame, limit);
+    clear(&world.arena);
+  }
+
+  return ref;
+}
+static bool same_result(Result a, Result b) {
+  return a.status == b.status && a.gas == b.gas && a.output.n == b.output.n &&
+         (!a.output.n || !memcmp(a.output.p, b.output.p, a.output.n));
+}
+static int run_trace(FILE *out, J *root, const char *mode, bool cold,
+                     bool profile, Gas limit) {
+  World cache = {0}, world = {0};
+  uint64_t wall = 0;
+  Result timed = {0};
+  if (profile) {
+    if (!cold)
+      prime(&cache, root, limit, false, call, compile_code);
+    Frame f = setup(&world, root, cold ? NULL : &cache);
+    uint64_t start = now();
+    timed = call(&world, f, limit);
+    wall = now() - start;
+  }
+  // Replay with independent schedules at exactly the same initial heat.
+  World replay = {0}, instrumented = {0};
+  if (profile && !cold)
+    prime(&instrumented, root, limit, false, observed, traced_compile);
+  Frame f = setup(&replay, root, profile && !cold ? &instrumented : NULL);
+  trace_start(profile ? NULL : out);
+  Result r = observed(&replay, f, limit);
+  int rc = 0;
+  if (profile && !same_result(timed, r)) {
+    fprintf(stderr, "inconsistent profile execution\n");
+    rc = 1;
+  }
+  char *name = yyjson_val_write(get(root, "name"), 0, NULL);
+  if (!name)
+    abort();
+  trace_finish(out, name, mode, r, limit, wall);
+  free(name);
+  clear(&replay.arena);
+  clear(&instrumented.arena);
+  clear(&world.arena);
+  clear(&cache.arena);
+  return rc;
+}
 int main(int argc, char **argv) {
+  const char *destination = NULL;
+  bool profile = false;
   const char *path = NULL, *mode = "warm";
   long min = 15, max = 200, warm = 20, target = 1500;
   for (int i = 1; i < argc; i += 2) {
@@ -74,7 +145,12 @@ int main(int argc, char **argv) {
     char *k = argv[i], *v = argv[i + 1];
     if (!strcmp(k, "--workload"))
       path = v;
-    else if (!strcmp(k, "--engine")) {
+    else if (!strcmp(k, "--trace") || !strcmp(k, "--trace-profile")) {
+      if (destination)
+        return 2;
+      destination = v;
+      profile = !strcmp(k, "--trace-profile");
+    } else if (!strcmp(k, "--engine")) {
       if (strcmp(v, "guillotine-c"))
         return 2;
     } else if (!strcmp(k, "--mode"))
@@ -110,23 +186,23 @@ int main(int argc, char **argv) {
   const char *fork = str(get(root, "hardfork"));
   if (strcmp(fork, "CANCUN") && strcmp(fork, "OSAKA") && strcmp(fork, "PRAGUE"))
     return 2;
-  World cache = {0};
-  Frame f = setup(&cache, root, NULL);
   Gas limit = NUM(get(root, "tx"), "gas_limit");
-  Result ref = call(&cache, f, limit);
-  // Warm runs keep schedules across samples. Give every contract the
-  // transaction ran a schedule, then repeat the transaction untimed until
-  // each region it executes has reached the compile threshold.
-  for (int j = 0; j < 1024; j++)
-    for (Account *a = cache.accounts[j]; a; a = a->next)
-      if (a->heat && !a->schedule)
-        a->schedule = compile_code(&cache.arena, a->code, cache.fork);
-  for (int i = 0; !cold && i < HOT_VISITS; i++) {
-    World world = {0};
-    Frame frame = setup(&world, root, &cache);
-    call(&world, frame, limit);
-    clear(&world.arena);
+  if (destination) {
+    FILE *out = !strcmp(destination, "-") ? stdout : fopen(destination, "w");
+    if (!out) {
+      perror(destination);
+      return 1;
+    }
+    int rc = run_trace(out, root, mode, cold, profile, limit);
+    if (ferror(out))
+      rc = 1;
+    if (fclose(out))
+      rc = 1;
+    yyjson_doc_free(doc);
+    return rc;
   }
+  World cache = {0};
+  Result ref = prime(&cache, root, limit, cold, call, compile_code);
   uint64_t *samples = calloc(max, sizeof(*samples));
   if (!samples)
     abort();
@@ -138,9 +214,7 @@ int main(int argc, char **argv) {
     uint64_t start = now();
     Result r = call(&world, frame, limit);
     uint64_t dt = now() - start;
-    if (r.status != ref.status || r.gas != ref.gas ||
-        r.output.n != ref.output.n ||
-        (r.output.n && memcmp(r.output.p, ref.output.p, r.output.n))) {
+    if (!same_result(r, ref)) {
       fprintf(stderr, "inconsistent execution\n");
       return 1;
     }

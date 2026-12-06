@@ -26,6 +26,20 @@ static void divisions(void) {
     mpn_tdiv_qr(q.limbs, r.limbs, 0, a.limbs, 4, b.limbs, 4 - clz(b.x) / 64);
     assert(divide(a.x, b.x, false) == q.x);
     assert(divide(a.x, b.x, true) == r.x);
+    uint256_t y, low;
+    for (int j = 0; j < 4; j++)
+      y.limbs[j] = random_limb();
+    uint64_t t[8], quotient[8];
+    mpn_mul_n(t, a.limbs, y.limbs, 4);
+    memcpy(low.limbs, t, 32);
+    assert(multiply(a.x, y.x) == low.x);
+    int n = 4 - clz(b.x) / 64;
+    r.x = 0;
+    mpn_tdiv_qr(quotient, r.limbs, 0, t, 8, b.limbs, n);
+    assert(modular(a.x, y.x, b.x, true) == r.x);
+    t[4] = mpn_add_n(t, a.limbs, y.limbs, 4);
+    mpn_tdiv_qr(quotient, r.limbs, 0, t, 5, b.limbs, n);
+    assert(modular(a.x, y.x, b.x, false) == r.x);
   }
 }
 int main(void) {

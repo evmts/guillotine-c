@@ -26,3 +26,10 @@ endif()
 if(FORCE_TIER0)
   target_compile_definitions(evm PUBLIC FORCE_TIER0)
 endif()
+
+# Keep instrumentation out of the normal interpreter and its dispatch table.
+add_library(trace_vm OBJECT src/vm.c)
+target_compile_definitions(trace_vm PRIVATE INSTRUMENT_VM
+  invoke=traced_invoke execute=traced_execute compile_code=traced_compile)
+target_link_libraries(trace_vm PRIVATE evm)
+target_link_libraries(guillotine-c-bench trace_vm)
