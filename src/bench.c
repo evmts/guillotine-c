@@ -13,7 +13,9 @@ static int cmp(const void *a, const void *b) {
 }
 static Frame setup(World *w, J *root, World *cache) {
   J *tx = get(root, "tx"), *b = get(root, "block");
-  w->fork = !strcmp(str(get(root, "hardfork")), "CANCUN") ? Cancun : Osaka;
+  w->fork = !strcmp(str(get(root, "hardfork")), "CANCUN")   ? Cancun
+            : !strcmp(str(get(root, "hardfork")), "PRAGUE") ? Prague
+                                                            : Osaka;
   w->origin = NUM(tx, "caller");
   w->price = NUM(tx, "gas_price");
   w->chain = NUM(b, "chain_id");
@@ -27,8 +29,11 @@ static Frame setup(World *w, J *root, World *cache) {
   EACH(get(root, "accounts"), i, v) {
     U addr = NUM(v, "address");
     init_account(w, addr, v);
-    if (cache)
-      account(w, addr)->schedule = account(cache, addr)->schedule;
+    if (cache) {
+      Account *src = account(cache, addr), *dst = account(w, addr);
+      dst->schedule = src->schedule;
+      dst->seen = src->seen;
+    }
   }
   U to = NUM(tx, "to");
   Bytes data = DATA(tx, "input");
@@ -41,6 +46,8 @@ static Frame setup(World *w, J *root, World *cache) {
                  .gas = gas};
 }
 static Result call(World *w, Frame f, Gas limit) {
+  if (f.gas < 0)
+    return (Result){0};
   Result r = invoke(w, f, f.self->addr, 241);
   Gas used = limit - r.gas;
   used -= MIN(w->refund, used / 5);
@@ -96,6 +103,9 @@ int main(int argc, char **argv) {
   if (!str(get(root, "name")) || !str(get(root, "hardfork")) ||
       !get(root, "tx") || !get(root, "accounts"))
     return 2;
+  const char *fork = str(get(root, "hardfork"));
+  if (strcmp(fork, "CANCUN") && strcmp(fork, "OSAKA") && strcmp(fork, "PRAGUE"))
+    return 2;
   World cache = {0};
   Frame f = setup(&cache, root, NULL);
   Gas limit = NUM(get(root, "tx"), "gas_limit");
@@ -121,7 +131,7 @@ int main(int argc, char **argv) {
       for (int j = 0; j < 1024; j++)
         for (Account *a = world.accounts[j]; a; a = a->next) {
           Account *t = account(&cache, a->addr);
-          if (t->schedule == (Schedule *)1 && a->schedule != (Schedule *)1 &&
+          if (t->seen && !t->schedule &&
               a->schedule) { // Promote once in the persistent arena.
             t->schedule = compile_code(&cache.arena, t->code, cache.fork);
           }

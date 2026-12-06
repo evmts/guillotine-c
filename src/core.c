@@ -37,6 +37,15 @@ Bytes dupbytes(Arena *a, const void *p, size_t n) {
   return SPAN(b, n);
 }
 U load(const B *p, size_t n) {
+  if (n == 32) {
+    uint256_t v;
+    for (int i = 0; i < 4; i++) {
+      uint64_t limb;
+      memcpy(&limb, p + 8 * i, 8);
+      v.limbs[3 - i] = __builtin_bswap64(limb);
+    }
+    return v.x;
+  }
   U x = 0;
   for (size_t i = 0; i < n; i++)
     x = x << 8 | p[i];
@@ -63,10 +72,57 @@ U divide(U x, U y, bool rem) {
     return rem ? (uint64_t)x % (uint64_t)y : (uint64_t)x / (uint64_t)y;
   if (x < y)
     return rem ? x : 0;
+  typedef unsigned __int128 Wide;
   uint256_t a = {x}, b = {y}, q = {0}, r = {0};
-  mpn_tdiv_qr(q.limbs, r.limbs, 0, a.limbs, 4 - clz(x) / 64, b.limbs,
-              4 - clz(y) / 64);
-  return rem ? r.x : q.x;
+  int n = 4 - clz(y) / 64, m = 4 - clz(x) / 64;
+  if (n == 1) {
+    uint64_t carry = 0;
+    for (int j = m - 1; j >= 0; j--) {
+      Wide pair = ((Wide)carry << 64) | a.limbs[j];
+      q.limbs[j] = pair / b.limbs[0];
+      carry = pair % b.limbs[0];
+    }
+    return rem ? carry : q.x;
+  }
+  // Knuth D. Normalize so the high divisor limb is at least 2^63.
+  unsigned shift = __builtin_clzll(b.limbs[n - 1]);
+  uint64_t u[5] = {0}, v[4] = {0};
+  for (int i = 0; i < m; i++) {
+    Wide t = (Wide)a.limbs[i] << shift;
+    u[i] |= (uint64_t)t;
+    u[i + 1] = t >> 64;
+  }
+  b.x <<= shift;
+  memcpy(v, b.limbs, sizeof(v));
+  for (int j = m - n; j >= 0; j--) {
+    Wide pair = ((Wide)u[j + n] << 64) | u[j + n - 1];
+    uint64_t digit =
+        u[j + n] == v[n - 1] ? UINT64_MAX : (uint64_t)(pair / v[n - 1]);
+    Wide residue = pair - (Wide)digit * v[n - 1];
+    while (residue <= UINT64_MAX &&
+           (Wide)digit * v[n - 2] > ((residue << 64) | u[j + n - 2])) {
+      digit--;
+      residue += v[n - 1];
+    }
+    uint64_t borrow = 0;
+    for (int i = 0; i < n; i++) {
+      Wide t = (Wide)digit * v[i] + borrow;
+      borrow = (t >> 64) + (u[j + i] < (uint64_t)t);
+      u[j + i] -= (uint64_t)t;
+    }
+    if (u[j + n] < borrow) {
+      digit--;
+      uint64_t carry = 0;
+      for (int i = 0; i < n; i++) {
+        Wide sum = (Wide)u[j + i] + v[i] + carry;
+        u[j + i] = sum;
+        carry = sum >> 64;
+      }
+    }
+    q.limbs[j] = digit;
+  }
+  memcpy(r.limbs, u, sizeof(r.limbs[0]) * n);
+  return rem ? r.x >> shift : q.x;
 }
 U modular(U x, U y, U m, bool mul) {
   if (!m)
@@ -211,13 +267,33 @@ Account *account(World *w, U addr) {
   *a = (Account){.addr = addr, .next = *p};
   return *p = a;
 }
-static Slot **find(Account *a, U k) {
-  size_t i = hash(k) & (a->cap - 1);
-  while (a->table[i] && a->table[i]->k != k)
-    i = (i + 1) & (a->cap - 1);
-  return a->table + i;
+// Robin Hood probing moves pointers only. Journal entries keep stable slot
+// addresses.
+static void insert(Account *a, Slot *s) {
+  size_t mask = a->cap - 1, i = hash(s->k) & mask, distance = 0;
+  while (a->table[i]) {
+    Slot *other = a->table[i];
+    size_t theirs = (i - hash(other->k)) & mask;
+    if (theirs < distance) {
+      a->table[i] = s;
+      s = other;
+      distance = theirs;
+    }
+    i = (i + 1) & mask;
+    distance++;
+  }
+  a->table[i] = s;
 }
 Slot *slot(World *w, Account *a, U k) {
+  if (a->cap) {
+    size_t mask = a->cap - 1, i = hash(k) & mask;
+    while (a->table[i]) {
+      Slot *s = a->table[i];
+      if (s->k == k)
+        return s;
+      i = (i + 1) & mask;
+    }
+  }
   if (a->count * 4 >= a->cap * 3) {
     Slot **old = a->table;
     size_t n = a->cap;
@@ -226,32 +302,38 @@ Slot *slot(World *w, Account *a, U k) {
     memset(a->table, 0, a->cap * sizeof(Slot *));
     for (size_t i = 0; i < n; i++)
       if (old[i])
-        *find(a, old[i]->k) = old[i];
+        insert(a, old[i]);
   }
-  Slot **p = find(a, k);
-  if (!*p) {
-    *p = alloc(&w->arena, sizeof(Slot));
-    **p = (Slot){.k = k};
-    a->count++;
-  }
-  return *p;
+  Slot *s = alloc(&w->arena, sizeof(Slot));
+  *s = (Slot){.k = k};
+  insert(a, s);
+  a->count++;
+  return s;
 }
+// Index checkpoints survive growth of the contiguous journal.
 struct Undo {
-  Undo *prev;
   void *p;
-  size_t n;
-  B bytes[];
+  B bytes[32];
+  B n;
 };
 void save(World *w, void *p, size_t n) {
-  Undo *u = alloc(&w->arena, sizeof(*u) + n);
-  *u = (Undo){w->undo, p, n};
+  if (n > 32)
+    abort();
+  if (w->undo == w->journal_capacity) {
+    w->journal_capacity = w->undo ? 2 * w->undo : 16;
+    Undo *next = alloc(&w->arena, w->journal_capacity * sizeof(Undo));
+    if (w->undo)
+      memcpy(next, w->journal, w->undo * sizeof(Undo));
+    w->journal = next;
+  }
+  Undo *u = &w->journal[w->undo++];
+  u->p = p;
+  u->n = n;
   memcpy(u->bytes, p, n);
-  w->undo = u;
 }
-void revert(World *w, Undo *mark) {
-  while (w->undo != mark) {
-    Undo *u = w->undo;
+void revert(World *w, size_t mark) {
+  while (w->undo > mark) {
+    Undo *u = &w->journal[--w->undo];
     memcpy(u->p, u->bytes, u->n);
-    w->undo = u->prev;
   }
 }

@@ -1,6 +1,29 @@
 #include "evm.h"
 #include <assert.h>
+static uint64_t random_limb(void) {
+  static uint64_t x = 0x71623aefd631859d;
+  x ^= x << 13;
+  x ^= x >> 7;
+  x ^= x << 17;
+  return x;
+}
+static void divisions(void) {
+  for (int i = 0; i < 50000; i++) {
+    uint256_t a, b, q = {0}, r = {0};
+    for (int j = 0; j < 4; j++) {
+      a.limbs[j] = random_limb();
+      b.limbs[j] = random_limb();
+    }
+    b.x >>= i % 256;
+    if (!b.x)
+      b.x = 1;
+    mpn_tdiv_qr(q.limbs, r.limbs, 0, a.limbs, 4, b.limbs, 4 - clz(b.x) / 64);
+    assert(divide(a.x, b.x, false) == q.x);
+    assert(divide(a.x, b.x, true) == r.x);
+  }
+}
 int main(void) {
+  divisions();
   World w = {.fork = Osaka};
   Account *a = account(&w, 300);
   a->exists = true;
@@ -23,7 +46,7 @@ int main(void) {
   for (int i = 0; i < 2; i++)
     assert(!invoke(&w, (Frame){.self = a, .gas = 100}, 300, 241).status);
   U root = state_root(&w);
-  Undo *mark = w.undo;
+  size_t mark = w.undo;
   Slot *s = slot(&w, a, 17);
   SAVE(&w, s->v);
   s->v = 3;

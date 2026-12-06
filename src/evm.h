@@ -64,7 +64,7 @@ typedef struct Account {
   Bytes code;
   Slot **table;
   size_t cap, count;
-  bool exists, warm, created, destroyed, touched;
+  bool exists, warm, created, destroyed, touched, seen;
   Schedule *schedule;
   struct Account *next;
 } Account;
@@ -72,11 +72,15 @@ typedef struct Undo Undo;
 typedef struct {
   Arena arena;
   Account *accounts[1024];
-  Undo *undo;
+  Undo *journal;
+  size_t undo, journal_capacity, log_capacity;
+  struct Scratch *spare;
   int fork;
   U origin, price, coinbase, time, number, random, limit, chain, base, blobbase,
       *hashes;
   size_t nhashes;
+  U (*block_hash)(void *, uint64_t);
+  void *host;
   Gas refund;
   Bytes logs;
 } World;
@@ -84,7 +88,7 @@ Account *account(World *, U);
 Slot *slot(World *, Account *, U);
 void save(World *, void *, size_t);
 #define SAVE(w, x) save(w, &(x), sizeof(x))
-void revert(World *, Undo *);
+void revert(World *, size_t);
 typedef struct {
   Account *self;
   U caller, value;

@@ -1,10 +1,19 @@
 #include "evm.h"
-typedef struct {
-  uint32_t pc, next, target, cost;
-  uint16_t need, peak;
-  B op, fused;
-  U imm;
+// Most instructions occupy one 16-byte slot. Wide PUSH data occupies the
+// next two slots. The PC map is consulted only on non-static jumps.
+typedef union {
+  struct {
+    uint32_t cost;
+    uint16_t next, need, peak;
+    B op, fused;
+    union {
+      uint32_t literal, target;
+    };
+  };
+  B data[16];
 } DispatchItem;
+_Static_assert(sizeof(DispatchItem) == 16, "dispatch layout");
+enum { MASK160 = 0xb0, BRANCH = 0xb1 };
 struct Schedule {
   DispatchItem *items;
   uint32_t *map;
@@ -72,7 +81,9 @@ static bool binary(int op) {
 }
 Schedule *compile_code(Arena *a, Bytes code, int fork) {
   Schedule *s = alloc(a, sizeof(*s));
-  s->items = alloc(a, (code.n + 1) * sizeof(DispatchItem));
+  if (code.n > 49152)
+    return NULL;
+  s->items = alloc(a, (code.n + 3) * sizeof(DispatchItem));
   s->map = alloc(a, (code.n + 1) * 4);
   memset(s->map, 255, (code.n + 1) * 4);
   size_t n = 0;
@@ -83,13 +94,28 @@ Schedule *compile_code(Arena *a, Bytes code, int fork) {
     B op = code.p[pc++];
     DispatchItem *d = s->items + n;
     s->map[start] = n++;
-    *d = (DispatchItem){.pc = start, .op = op, .target = UINT32_MAX};
+    *d = (DispatchItem){.op = op};
     int need = 0, change = 0, g = cost(op);
     bool batch = true;
-    if (op >= 0x60 && op <= 0x7f) {
+    if ((op == 16 || op == 17 || op == 20 || op == 21) && pc < code.n &&
+        code.p[pc] >= 96 && code.p[pc] <= 127 &&
+        pc + code.p[pc] - 94 < code.n && code.p[pc + code.p[pc] - 94] == 87) {
+      int len = code.p[pc++] - 95;
+      U dest = load(code.p + pc, len);
+      pc += len + 1;
+      d->target = dest < code.n ? (uint32_t)dest : UINT32_MAX;
+      d->fused = BRANCH;
+      need = op == 21 ? 1 : 2;
+      change = -need;
+      g += 13;
+      batch = false;
+      if (op == 21)
+        d->peak = 1;
+    } else if (op >= 0x60 && op <= 0x7f) {
       int len = op - 95;
+      U imm = 0;
       for (int i = 0; i < len; i++, pc++)
-        d->imm = d->imm << 8 | (pc < code.n ? code.p[pc] : 0);
+        imm = imm << 8 | (pc < code.n ? code.p[pc] : 0);
       change = 1;
       if (pc < code.n &&
           (binary(code.p[pc]) || code.p[pc] == 86 || code.p[pc] == 87)) {
@@ -100,13 +126,28 @@ Schedule *compile_code(Arena *a, Bytes code, int fork) {
         if (b >= 86)
           batch = false;
       }
+      if (!batch)
+        d->target = imm < code.n ? (uint32_t)imm : UINT32_MAX;
+      else if (d->fused == 22 && imm == MASK)
+        d->fused = MASK160;
+      else if (len <= 4)
+        d->literal = imm;
+      else {
+        memcpy(d + 1, &imm, 32);
+        n += 2;
+      }
     } else if (op >= 128 && op <= 159) {
       need = op < 144 ? op - 127 : op - 142;
       change = op < 144;
-      if (pc < code.n && binary(code.p[pc])) {
+      if (pc < code.n &&
+          (binary(code.p[pc]) || (op == 129 && code.p[pc] == 82))) {
         d->fused = code.p[pc++];
         g += cost(d->fused);
         change--;
+        if (d->fused == 82) {
+          change = -1;
+          batch = false;
+        }
       }
     } else if (binary(op)) {
       need = 2;
@@ -141,11 +182,17 @@ Schedule *compile_code(Arena *a, Bytes code, int fork) {
     if (!batch)
       block = NULL;
   }
+  // Fix forward references without scanning bytecode a second time.
   for (size_t i = 0; i < n; i++) {
     DispatchItem *d = s->items + i;
-    if ((d->fused == 86 || d->fused == 87) && d->imm < code.n &&
-        code.p[(size_t)d->imm] == 91 && s->map[(size_t)d->imm] != UINT32_MAX)
-      d->target = d->imm;
+    if (d->op != 80 &&
+        (d->fused == 86 || d->fused == 87 || d->fused == BRANCH)) {
+      if (d->target >= code.n || code.p[d->target] != 91)
+        d->target = UINT32_MAX;
+      else
+        d->target = s->map[d->target];
+    } else if (d->op >= 100 && d->op <= 127 && d->fused != MASK160)
+      i += 2;
   }
   return s;
 }
@@ -176,9 +223,9 @@ Result invoke(World *w, Frame f, U target, int op) {
   Account *a = f.self, *from = account(w, f.caller);
   if (f.depth > 1024 || (op != 244 && from->balance < f.value))
     return (Result){0, f.gas, {0}};
-  Undo *mark = w->undo;
+  size_t mark = w->undo;
   Gas refund = w->refund;
-  Bytes logs = w->logs;
+  size_t log_mark = w->logs.n;
   if (create) {
     if (a->nonce || a->code.n)
       return (Result){0};
@@ -211,14 +258,10 @@ Result invoke(World *w, Frame f, U target, int op) {
         t = account(w, load(t->code.p + 3, 20));
       f.code = t->code;
       if (f.code.n && f.code.n <= 49152) {
-        if (!t->schedule) {
-          SAVE(w, t->schedule);
-          t->schedule = (Schedule *)1;
-        } else {
-          if (t->schedule == (Schedule *)1)
-            t->schedule = compile_code(&w->arena, f.code, w->fork);
-          f.schedule = t->schedule;
-        }
+        if (t->seen && !t->schedule)
+          t->schedule = compile_code(&w->arena, f.code, w->fork);
+        t->seen = true;
+        f.schedule = t->schedule;
       }
     }
     r = execute(w, f);
@@ -236,16 +279,26 @@ Result invoke(World *w, Frame f, U target, int op) {
       a->code = r.output;
       SAVE(w, a->schedule);
       a->schedule = NULL;
+      SAVE(w, a->seen);
+      a->seen = false;
     }
   }
   if (r.status != 1) {
     revert(w, mark);
-    w->logs = logs;
+    w->logs.n = log_mark;
     w->refund = refund;
   }
   return r;
 }
-static bool expand(B **mem, size_t *size, size_t *cap, U off, U len, Gas *gas) {
+// Reuse aligned stack and memory slabs across sibling calls.
+typedef struct Scratch {
+  struct Scratch *next;
+  B *memory;
+  size_t capacity;
+  _Alignas(64) U stack[1024];
+} Scratch;
+static bool expand(Arena *arena, B **mem, size_t *size, size_t *cap, U off,
+                   U len, Gas *gas) {
   if (!len)
     return true;
   if (off > UINT32_MAX || len > UINT32_MAX)
@@ -259,9 +312,9 @@ static bool expand(B **mem, size_t *size, size_t *cap, U off, U len, Gas *gas) {
   *gas -= c;
   if (words * 32 > *cap) {
     *cap = words * 64;
-    B *p = realloc(*mem, *cap);
-    if (!p)
-      return false;
+    B *p = alloc(arena, *cap);
+    if (*size)
+      memcpy(p, *mem, *size);
     *mem = p;
   }
   memset(*mem + *size, 0, words * 32 - *size);
@@ -284,7 +337,7 @@ static void copy(B *p, Bytes b, U off, size_t n) {
   } while (0)
 #define MEM(o, n)                                                              \
   do {                                                                         \
-    if (!expand(&mem, &size, &cap, o, n, &gas))                                \
+    if (!expand(&w->arena, &mem, &size, &cap, o, n, &gas))                     \
       goto fail;                                                               \
   } while (0)
 #define PTR(o, n) ((n) ? mem + (size_t)(o) : NULL)
@@ -311,16 +364,27 @@ static void copy(B *p, Bytes b, U off, size_t n) {
 Result execute(World *w, Frame f) {
   if (!f.code.n)
     return (Result){1, f.gas, {0}};
-  U *stack = aligned_alloc(64, 1024 * sizeof(U));
-  if (!stack)
-    abort();
+  Scratch *scratch = w->spare;
+  if (scratch)
+    w->spare = scratch->next;
+  else {
+    scratch = alloc(&w->arena, sizeof(*scratch));
+    scratch->capacity = 0;
+    scratch->memory = NULL;
+  }
+  U *stack = scratch->stack;
   int sp = 0, h = w->fork;
   Gas gas = f.gas;
   Bytes code = f.code, ret = {0};
-  B *mem = NULL, *bitmap = NULL;
-  size_t pc = 0, scan = 0, size = 0, cap = 0;
+  B *mem = scratch->memory, *bitmap = NULL;
+  size_t pc = 0, scan = 0, size = 0, cap = scratch->capacity;
   Account *self = f.self;
   Schedule *sched = f.schedule;
+#ifdef FORCE_TIER1
+  if (!sched)
+    sched = compile_code(&w->arena, code, h);
+#endif
+  DispatchItem *ip = sched ? sched->items : NULL;
   Result r = {0};
   while (pc < code.n) {
     size_t start = pc;
@@ -330,25 +394,67 @@ Result execute(World *w, Frame f) {
     Account *t;
     Slot *l;
     if (sched) {
-      d = sched->items + sched->map[start];
+      d = ip++;
       op = d->op;
       pc = d->next;
       if (sp < d->need || sp + d->peak > 1024)
         goto fail;
       CHARGE(d->cost);
+      if (d->fused == BRANCH && op != 80) {
+        a = POP;
+        bool take = !a;
+        if (op != 21) {
+          b = POP;
+          take = op == 16 ? a < b : op == 17 ? a > b : a == b;
+        }
+        if (take)
+          goto static_jump;
+        continue;
+      }
     } else
       CHARGE(cost(op));
     if (op >= 96 && op <= 159) {
       if (op <= 127) {
-        if (d)
-          a = d->imm;
-        else {
+        if (d) {
+          if (d->fused == MASK160) {
+            TOP &= MASK;
+            continue;
+          }
+          if (d->fused == 86 || d->fused == 87) {
+            if (d->fused == 87 && !POP)
+              continue;
+          static_jump:
+            if (d->target == UINT32_MAX)
+              goto fail;
+            ip = sched->items + d->target;
+            pc = ip->next - 1;
+            continue;
+          }
+          if (op <= 99)
+            a = d->literal;
+          else {
+            memcpy(&a, ip, 32);
+            ip += 2;
+          }
+        } else {
           a = 0;
           for (int i = 95; i < op; i++, pc++)
             a = a << 8 | (pc < code.n ? code.p[pc] : 0);
         }
+        if (d && d->fused) {
+          b = TOP;
+          op = d->fused;
+          goto binary_dispatch;
+        }
         PUSH(a);
       } else if (op <= 143) {
+        if (d && d->fused == 82) {
+          a = stack[sp - 2];
+          b = POP;
+          MEM(a, 32);
+          store(mem + (size_t)a, b);
+          continue;
+        }
         NEED(op - 127);
         PUSH(stack[sp - (op - 127)]);
       } else {
@@ -365,6 +471,7 @@ Result execute(World *w, Frame f) {
       NEED(2);
       a = POP;
       b = TOP;
+    binary_dispatch:;
       static const void *dispatch[] = {
           [1] = &&add,   [2] = &&mul,  [3] = &&sub,   [4] = &&divu,
           [5] = &&divs,  [6] = &&modu, [7] = &&mods,  [16] = &&lt,
@@ -570,9 +677,9 @@ Result execute(World *w, Frame f) {
       break;
     case 64: {
       CHECK(1);
-      char buf[32];
-      int n = snprintf(buf, sizeof(buf), "%llu", (unsigned long long)TOP);
-      TOP = TOP < w->number && w->number - TOP <= 256 ? keccak(buf, n) : 0;
+      TOP = TOP < w->number && w->number - TOP <= 256 && w->block_hash
+                ? w->block_hash(w->host, (uint64_t)TOP)
+                : 0;
       break;
     }
     case 65:
@@ -705,18 +812,13 @@ Result execute(World *w, Frame f) {
       a = POP;
       if (op == 87 && !POP)
         break;
-      if (d && d->fused) {
-        if (d->target == UINT32_MAX)
-          goto fail;
-        pc = d->target;
-        break;
-      }
       if (a >= code.n || code.p[(size_t)a] != 91)
         goto fail;
       pc = a;
       if (sched) {
         if (sched->map[pc] == UINT32_MAX)
           goto fail;
+        ip = sched->items + sched->map[pc];
       } else {
         if (!bitmap) {
           bitmap = calloc((code.n + 7) / 8, 1);
@@ -782,8 +884,16 @@ Result execute(World *w, Frame f) {
       }
       fields[1] = rlp(ar, concat(ar, topics, n), true);
       fields[2] = rlp(ar, SPAN(PTR(a, b), b), false);
-      Bytes parts[] = {w->logs, rlp(ar, concat(ar, fields, 3), true)};
-      w->logs = concat(ar, parts, 2);
+      Bytes entry = rlp(ar, concat(ar, fields, 3), true);
+      if (w->logs.n + entry.n > w->log_capacity) {
+        w->log_capacity = 2 * (w->logs.n + entry.n);
+        B *next = alloc(ar, w->log_capacity);
+        if (w->logs.n)
+          memcpy(next, w->logs.p, w->logs.n);
+        w->logs.p = next;
+      }
+      memcpy(w->logs.p + w->logs.n, entry.p, entry.n);
+      w->logs.n += entry.n;
       break;
     }
     case 240:
@@ -800,8 +910,7 @@ Result execute(World *w, Frame f) {
       MEM(a, b);
       CHARGE(WORDS(b) * ((h >= Shanghai ? 2 : 0) + (op == 245 ? 6 : 0)));
       ret = (Bytes){0};
-      if (self->balance < v || f.depth >= 1024 ||
-          self->nonce >= UINT64_MAX) {
+      if (self->balance < v || f.depth >= 1024 || self->nonce >= UINT64_MAX) {
         PUSH(0);
         break;
       }
@@ -932,8 +1041,10 @@ success:
 fail:
   r = (Result){0};
 done:
-  free(mem);
-  free(stack);
+  scratch->memory = mem;
+  scratch->capacity = cap;
+  scratch->next = w->spare;
+  w->spare = scratch;
   free(bitmap);
   return r;
 }

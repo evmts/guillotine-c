@@ -35,7 +35,8 @@ BUILD_URL=$("$CFBOX" sign --hours 24 cache/guillotine-c-build.tzst)
   --env "USER_CMD=$CMD" \
   "$REPO_ROOT" -- bash -euo pipefail -c '
 export DEBIAN_FRONTEND=noninteractive
-apt-get update -qq && apt-get install -y -qq clang-19 lld-19 cmake ninja-build libgmp-dev libssl-dev zstd > /dev/null
+apt-get update -qq
+apt-get install -y -qq clang-19 lld-19 cmake ninja-build libgmp-dev libssl-dev zstd > /dev/null
 mkdir -p /opt /tmp/eest /tmp/bins /tmp/hillclimb
 curl -fsS "$DEPS_URL" | zstd -dcq | tar -xf - -C /opt &
 P1=$!
@@ -51,14 +52,16 @@ if [[ "$NEED_BENCH" == "1" ]]; then
   P4=$!
 fi
 if [[ "$NEED_HILLCLIMB" == "1" ]]; then
-  (curl -fsS "$HC_URL" | zstd -dcq | tar -xf - -C /tmp/hillclimb || true) &
+  curl -fsS "$HC_URL" | zstd -dcq | tar -xf - -C /tmp/hillclimb &
   P5=$!
 fi
 if [[ "$USE_BUILD_CACHE" == "1" ]]; then
-  (curl -fsS "$BUILD_URL" 2>/dev/null | zstd -dcq | tar -xf - -C /work || true) &
+  curl -fsS "$BUILD_URL" | zstd -dcq | tar -xf - -C /work &
   P6=$!
 fi
-for pid in "$P1" "$P2" "$P3" "$P4" "$P5" "$P6"; do if [[ -n "$pid" ]]; then wait "$pid"; fi; done
+for pid in "$P1" "$P2" "$P3" "$P4" "$P5" "$P6"; do
+  if [[ -n "$pid" ]]; then wait "$pid"; fi
+done
 export EVM_DEPS=/opt/evm-deps
 export EEST_DIR=/tmp/eest/fixtures/state_tests
 export CC=clang-19

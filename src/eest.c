@@ -20,7 +20,7 @@ static const char *forks[] = {"Frontier",
 static U blobfee(int h, U excess) {
   U d = h >= Prague ? 5007716 : 3338477, total = 0, term = d;
   for (unsigned i = 1; term; i++) {
-    if (excess && term > ~(U)0 / excess)
+    if (excess && term > divide(~(U)0, excess, false))
       return ~(U)0;
     total += term;
     term = divide(term * excess, d * i, false);
@@ -283,8 +283,29 @@ static int visit(const char *path, const struct stat *st, int type) {
   }
   return 0;
 }
+// EEST defines synthetic ancestors by hashing the decimal block number.
+static U fixture_block_hash(void *host, uint64_t number) {
+  (void)host;
+  char buf[32];
+  int n = snprintf(buf, sizeof(buf), "%llu", (unsigned long long)number);
+  return keccak(buf, n);
+}
+static bool matches(const char *want, const char *ex) {
+  if (!ex || !want)
+    return ex == want;
+  size_t len = strlen(ex);
+  while (*want) {
+    size_t n = strcspn(want, "|");
+    if (n == len && !memcmp(want, ex, n))
+      return true;
+    want += n;
+    if (*want)
+      want++;
+  }
+  return false;
+}
 static void run(J *t, J *p, int h, const char *name, size_t index) {
-  World world = {.fork = h, .chain = 1};
+  World world = {.fork = h, .chain = 1, .block_hash = fixture_block_hash};
   World *w = &world;
   J *env = get(t, "env");
   w->coinbase = NUM(env, "currentCoinbase");
@@ -301,7 +322,7 @@ static void run(J *t, J *p, int h, const char *name, size_t index) {
   Bytes logs = rlp(&w->arena, w->logs, true);
   bool state = state_root(w) == NUM(p, "hash"),
        log = keccak(logs.p, logs.n) == NUM(p, "logs");
-  bool exception = ex ? (want && strstr(want, ex)) : !want;
+  bool exception = matches(want, ex);
   if (state && log && exception)
     passed++;
   else {
