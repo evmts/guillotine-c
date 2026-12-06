@@ -132,10 +132,31 @@ U divide_wide(U x, U y, bool rem) {
   uint256_t a = {x}, b = {y}, q = {0}, r = {0};
   int n = 4 - clz(y) / 64, m = 4 - clz(x) / 64;
   if (n == 1) {
-    uint64_t carry = 0;
-    for (int j = m - 1; j >= 0; j--)
-      q.limbs[j] = div128(carry, a.limbs[j], b.limbs[0], &carry);
-    return rem ? carry : q.x;
+    // Möller–Granlund division by an invariant limb: one divq builds the
+    // reciprocal of the normalized divisor, then each quotient limb costs
+    // two multiplications.
+    unsigned shift = __builtin_clzll(b.limbs[0]);
+    uint64_t d = b.limbs[0] << shift, unused,
+             v = div128(~d, UINT64_MAX, d, &unused),
+             carry = shift ? a.limbs[m - 1] >> (64 - shift) : 0;
+    for (int j = m - 1; j >= 0; j--) {
+      uint64_t low = a.limbs[j] << shift;
+      if (shift && j)
+        low |= a.limbs[j - 1] >> (64 - shift);
+      Wide t = (Wide)v * carry + (((Wide)carry << 64) | low);
+      uint64_t digit = (uint64_t)(t >> 64) + 1, r = low - digit * d;
+      if (r > (uint64_t)t) {
+        digit--;
+        r += d;
+      }
+      if (r >= d) {
+        digit++;
+        r -= d;
+      }
+      q.limbs[j] = digit;
+      carry = r;
+    }
+    return rem ? carry >> shift : q.x;
   }
   // Knuth D. Normalize so the high divisor limb is at least 2^63.
   unsigned shift = __builtin_clzll(b.limbs[n - 1]);

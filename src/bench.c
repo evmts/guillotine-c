@@ -114,11 +114,19 @@ int main(int argc, char **argv) {
   Frame f = setup(&cache, root, NULL);
   Gas limit = NUM(get(root, "tx"), "gas_limit");
   Result ref = call(&cache, f, limit);
-  // Warm runs start with a schedule for every contract the transaction ran.
+  // Warm runs keep schedules across samples. Give every contract the
+  // transaction ran a schedule, then repeat the transaction untimed until
+  // each region it executes has reached the compile threshold.
   for (int j = 0; j < 1024; j++)
     for (Account *a = cache.accounts[j]; a; a = a->next)
       if (a->heat && !a->schedule)
         a->schedule = compile_code(&cache.arena, a->code, cache.fork);
+  for (int i = 0; !cold && i < HOT_VISITS; i++) {
+    World world = {0};
+    Frame frame = setup(&world, root, &cache);
+    call(&world, frame, limit);
+    clear(&world.arena);
+  }
   uint64_t *samples = calloc(max, sizeof(*samples));
   if (!samples)
     abort();

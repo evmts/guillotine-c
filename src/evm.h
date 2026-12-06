@@ -157,4 +157,6 @@ U create_address(U, U);
 Bytes rlp(Arena *, Bytes, bool);
 Bytes integer(Arena *, U);
 Bytes concat(Arena *, Bytes *, size_t);
+// Visits to a jump target before its region is compiled.
+enum { HOT_VISITS = 3 };
 Schedule *compile_code(Arena *, Bytes, int);
