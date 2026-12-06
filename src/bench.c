@@ -1,0 +1,156 @@
+#include "json.h"
+#include <errno.h>
+#include <time.h>
+static uint64_t now(void) {
+  struct timespec t;
+  if (clock_gettime(CLOCK_MONOTONIC, &t))
+    abort();
+  return t.tv_sec * 1000000000ULL + t.tv_nsec;
+}
+static int cmp(const void *a, const void *b) {
+  uint64_t x = *(const uint64_t *)a, y = *(const uint64_t *)b;
+  return (x > y) - (x < y);
+}
+static Frame setup(World *w, J *root, World *cache) {
+  J *tx = get(root, "tx"), *b = get(root, "block");
+  w->fork = !strcmp(str(get(root, "hardfork")), "CANCUN") ? Cancun : Osaka;
+  w->origin = NUM(tx, "caller");
+  w->price = NUM(tx, "gas_price");
+  w->chain = NUM(b, "chain_id");
+  w->time = NUM(b, "timestamp");
+  w->number = NUM(b, "number");
+  w->limit = NUM(b, "gas_limit");
+  w->coinbase = NUM(b, "coinbase");
+  w->base = NUM(b, "basefee");
+  w->random = NUM(b, "prevrandao");
+  w->blobbase = 1;
+  EACH(get(root, "accounts"), i, v) {
+    U addr = NUM(v, "address");
+    init_account(w, addr, v);
+    if (cache)
+      account(w, addr)->schedule = account(cache, addr)->schedule;
+  }
+  U to = NUM(tx, "to");
+  Bytes data = DATA(tx, "input");
+  Gas gas = NUM(tx, "gas_limit");
+  gas -= prepare(w, to, data, get(tx, "access_list"), false);
+  return (Frame){.self = account(w, to),
+                 .caller = w->origin,
+                 .input = data,
+                 .value = NUM(tx, "value"),
+                 .gas = gas};
+}
+static Result call(World *w, Frame f, Gas limit) {
+  Result r = invoke(w, f, f.self->addr, 241);
+  Gas used = limit - r.gas;
+  used -= MIN(w->refund, used / 5);
+  if (w->fork >= Prague) {
+    Gas floor = 21000;
+    for (size_t i = 0; i < f.input.n; i++)
+      floor += f.input.p[i] ? 40 : 10;
+    if (floor > used)
+      used = floor;
+  }
+  r.gas = limit - used;
+  return r;
+}
+int main(int argc, char **argv) {
+  const char *path = NULL, *mode = "warm";
+  long min = 15, max = 200, warm = 20, target = 1500;
+  for (int i = 1; i < argc; i += 2) {
+    if (i + 1 >= argc)
+      return 2;
+    char *k = argv[i], *v = argv[i + 1];
+    if (!strcmp(k, "--workload"))
+      path = v;
+    else if (!strcmp(k, "--engine")) {
+      if (strcmp(v, "guillotine-c"))
+        return 2;
+    } else if (!strcmp(k, "--mode"))
+      mode = v;
+    else {
+      char *end;
+      errno = 0;
+      long x = strtol(v, &end, 10);
+      if (errno || *end || end == v || x < 0 || x > 10000000)
+        return 2;
+      if (!strcmp(k, "--warmup"))
+        warm = x;
+      else if (!strcmp(k, "--min-samples"))
+        min = x;
+      else if (!strcmp(k, "--max-samples"))
+        max = x;
+      else if (!strcmp(k, "--target-ms"))
+        target = x;
+      else
+        return 2;
+    }
+  }
+  bool cold = !strcmp(mode, "cold");
+  if (!path || (!cold && strcmp(mode, "warm")) || min < 1 || max < min)
+    return 2;
+  yyjson_doc *doc = yyjson_read_file(path, 0, NULL, NULL);
+  if (!doc)
+    return 2;
+  J *root = yyjson_doc_get_root(doc);
+  if (!str(get(root, "name")) || !str(get(root, "hardfork")) ||
+      !get(root, "tx") || !get(root, "accounts"))
+    return 2;
+  World cache = {0};
+  Frame f = setup(&cache, root, NULL);
+  Gas limit = NUM(get(root, "tx"), "gas_limit");
+  Result ref = call(&cache, f, limit);
+  uint64_t *samples = calloc(max, sizeof(*samples));
+  if (!samples)
+    abort();
+  long n = 0;
+  uint64_t total = 0;
+  for (long i = -warm; i < max; i++) {
+    World world = {0};
+    Frame frame = setup(&world, root, cold ? NULL : &cache);
+    uint64_t start = now();
+    Result r = call(&world, frame, limit);
+    uint64_t dt = now() - start;
+    if (r.status != ref.status || r.gas != ref.gas ||
+        r.output.n != ref.output.n ||
+        (r.output.n && memcmp(r.output.p, ref.output.p, r.output.n))) {
+      fprintf(stderr, "inconsistent execution\n");
+      return 1;
+    }
+    if (!cold) {
+      for (int j = 0; j < 1024; j++)
+        for (Account *a = world.accounts[j]; a; a = a->next) {
+          Account *t = account(&cache, a->addr);
+          if (t->schedule == (Schedule *)1 && a->schedule != (Schedule *)1 &&
+              a->schedule) { // Promote once in the persistent arena.
+            t->schedule = compile_code(&cache.arena, t->code, cache.fork);
+          }
+        }
+    }
+    clear(&world.arena);
+    if (i >= 0) {
+      samples[n++] = dt;
+      total += dt;
+      if (n >= min && total >= (uint64_t)target * 1000000)
+        break;
+    }
+  }
+  qsort(samples, n, sizeof(*samples), cmp);
+  char *name = yyjson_val_write(get(root, "name"), 0, NULL);
+  if (!name)
+    abort();
+  printf("{\"status\":\"ok\",\"engine\":\"guillotine-c\",\"mode\":\"%s\","
+         "\"workload\":%s,\"success\":%s,\"gas_used\":%lld,\"output_hex\":\"",
+         mode, name, ref.status == 1 ? "true" : "false",
+         (long long)(limit - ref.gas));
+  printhex(ref.output);
+  printf("\",\"median_ns\":%.1f,\"mean_ns\":%.2f,\"p95_ns\":%llu,\"samples\":%"
+         "ld}\n",
+         (samples[n / 2] + samples[(n - 1) / 2]) / 2.0, (double)total / n,
+         (unsigned long long)samples[(95 * n - 1) / 100], n);
+  free(name);
+  free(samples);
+  clear(&cache.arena);
+  yyjson_doc_free(doc);
+  return 0;
+}
