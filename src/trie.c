@@ -126,7 +126,7 @@ U state_root(World *w) {
       }
       Bytes v[] = {integer(a, x->nonce), integer(a, x->balance),
                    hashstr(a, root(a, s, m)),
-                   hashstr(a, keccak(x->code.p, x->code.n))};
+                   hashstr(a, code_hash(x))};
       store(b, x->addr);
       store(p[n].key, keccak(b + 12, 20));
       p[n++].val = list(a, v, 4);

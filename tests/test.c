@@ -41,10 +41,38 @@ int main(void) {
     assert(r.status == 1 && r.output.n == 32 && load(r.output.p, 32) == 5 &&
            r.gas == 66);
   }
+  assert(a->schedule);
+  // A 0x5b byte inside PUSH data is not a jump target in either tier.
   a->code = decode(&w.arena, "600456605b");
   a->schedule = NULL;
+  a->heat = 0;
   for (int i = 0; i < 2; i++)
     assert(!invoke(&w, (Frame){.self = a, .gas = 100}, 300, 241).status);
+  assert(a->schedule);
+  // Count to 100. The first run starts in Tier 0 and moves to Tier 1 at a
+  // backward jump. The second run starts in Tier 1. Both must agree.
+  Account *loop = account(&w, 301);
+  loop->exists = true;
+  loop->code = decode(&w.arena, "60005b600101806064116002575f5260205ff3");
+  Result first = invoke(&w, (Frame){.self = loop, .gas = 100000}, 301, 241);
+  assert(first.status == 1 && load(first.output.p, 32) == 100 && loop->schedule);
+  Result second = invoke(&w, (Frame){.self = loop, .gas = 100000}, 301, 241);
+  assert(second.status == 1 && second.gas == first.gas &&
+         load(second.output.p, 32) == 100);
+  // PUSH1 costs 3, each of 100 loop passes 29, and the return sequence 13,
+  // of which 3 pay for the first memory word.
+  assert(100000 - first.gas == 3 + 100 * 29 + 13);
+  // Out of gas inside the loop fails in both tiers.
+  loop->schedule = NULL;
+  loop->heat = 0;
+  assert(!invoke(&w, (Frame){.self = loop, .gas = 20}, 301, 241).status);
+  assert(!invoke(&w, (Frame){.self = loop, .gas = 1000}, 301, 241).status);
+  // A truncated PUSH reads zero bytes past the end of the code.
+  Account *tail = account(&w, 302);
+  tail->exists = true;
+  tail->code = decode(&w.arena, "61ff");
+  for (int i = 0; i < 2; i++)
+    assert(invoke(&w, (Frame){.self = tail, .gas = 3}, 302, 241).status == 1);
   U root = state_root(&w);
   size_t mark = w.undo;
   Slot *s = slot(&w, a, 17);

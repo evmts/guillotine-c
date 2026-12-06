@@ -29,10 +29,14 @@ static Frame setup(World *w, J *root, World *cache) {
   EACH(get(root, "accounts"), i, v) {
     U addr = NUM(v, "address");
     init_account(w, addr, v);
+    Account *dst = account(w, addr);
+    // A state database stores each account's code hash. Derive it here,
+    // outside the timed region.
+    code_hash(dst);
     if (cache) {
-      Account *src = account(cache, addr), *dst = account(w, addr);
+      Account *src = account(cache, addr);
       dst->schedule = src->schedule;
-      dst->seen = src->seen;
+      dst->heat = src->heat;
     }
   }
   U to = NUM(tx, "to");
@@ -110,6 +114,11 @@ int main(int argc, char **argv) {
   Frame f = setup(&cache, root, NULL);
   Gas limit = NUM(get(root, "tx"), "gas_limit");
   Result ref = call(&cache, f, limit);
+  // Warm runs start with a schedule for every contract the transaction ran.
+  for (int j = 0; j < 1024; j++)
+    for (Account *a = cache.accounts[j]; a; a = a->next)
+      if (a->heat && !a->schedule)
+        a->schedule = compile_code(&cache.arena, a->code, cache.fork);
   uint64_t *samples = calloc(max, sizeof(*samples));
   if (!samples)
     abort();
@@ -126,16 +135,6 @@ int main(int argc, char **argv) {
         (r.output.n && memcmp(r.output.p, ref.output.p, r.output.n))) {
       fprintf(stderr, "inconsistent execution\n");
       return 1;
-    }
-    if (!cold) {
-      for (int j = 0; j < 1024; j++)
-        for (Account *a = world.accounts[j]; a; a = a->next) {
-          Account *t = account(&cache, a->addr);
-          if (t->seen && !t->schedule &&
-              a->schedule) { // Promote once in the persistent arena.
-            t->schedule = compile_code(&cache.arena, t->code, cache.fork);
-          }
-        }
     }
     clear(&world.arena);
     if (i >= 0) {

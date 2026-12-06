@@ -52,8 +52,26 @@ U hex(const char *);
 Bytes decode(Arena *, const char *);
 void printhex(Bytes);
 int clz(U);
-U divide(U, U, bool);
-U modular(U, U, U, bool);
+U divide_wide(U, U, bool);
+U modular_wide(U, U, U, bool);
+// Operands that fit one limb skip the multi-limb routines.
+static inline U divide(U x, U y, bool rem) {
+  if ((x | y) <= UINT64_MAX) {
+    if (!y)
+      return 0;
+    return rem ? (uint64_t)x % (uint64_t)y : (uint64_t)x / (uint64_t)y;
+  }
+  return divide_wide(x, y, rem);
+}
+static inline U modular(U x, U y, U m, bool mul) {
+  if ((x | y | m) <= UINT64_MAX) {
+    if (!m)
+      return 0;
+    unsigned __int128 a = (uint64_t)x;
+    return (uint64_t)((mul ? a * (uint64_t)y : a + (uint64_t)y) % (uint64_t)m);
+  }
+  return modular_wide(x, y, m, mul);
+}
 typedef struct Slot {
   U k, v, original, transient;
   bool warm;
@@ -64,11 +82,21 @@ typedef struct Account {
   Bytes code;
   Slot **table;
   size_t cap, count;
-  bool exists, warm, created, destroyed, touched, seen;
+  bool exists, warm, created, destroyed, touched;
+  // Heat counts calls and backward jumps until the code earns a schedule.
+  uint32_t heat;
   Schedule *schedule;
+  // The cached hash is valid while hashed_code still equals code.p.
+  const B *hashed_code;
+  U code_hash;
   struct Account *next;
 } Account;
-typedef struct Undo Undo;
+// Index checkpoints survive growth of the contiguous journal.
+typedef struct {
+  void *p;
+  B bytes[32];
+  B n;
+} Undo;
 typedef struct {
   Arena arena;
   Account *accounts[1024];
@@ -86,8 +114,21 @@ typedef struct {
 } World;
 Account *account(World *, U);
 Slot *slot(World *, Account *, U);
-void save(World *, void *, size_t);
-#define SAVE(w, x) save(w, &(x), sizeof(x))
+U code_hash(Account *);
+void journal_grow(World *);
+static inline void save(World *w, void *p, size_t n) {
+  if (__builtin_expect(w->undo == w->journal_capacity, 0))
+    journal_grow(w);
+  Undo *u = &w->journal[w->undo++];
+  u->p = p;
+  u->n = (B)n;
+  memcpy(u->bytes, p, n);
+}
+#define SAVE(w, x)                                                             \
+  do {                                                                         \
+    _Static_assert(sizeof(x) <= 32, "journal entry too wide");                 \
+    save(w, &(x), sizeof(x));                                                  \
+  } while (0)
 void revert(World *, size_t);
 typedef struct {
   Account *self;
@@ -96,7 +137,10 @@ typedef struct {
   Gas gas;
   int depth;
   bool readonly;
-  Schedule *schedule;
+  // The account whose code runs, when the caller already resolved it.
+  Account *owner;
+  // First free word of the thread's EVM stack. NULL starts at the base.
+  U *stack;
 } Frame;
 typedef struct {
   int status;

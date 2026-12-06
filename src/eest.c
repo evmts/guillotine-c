@@ -58,6 +58,8 @@ static void authorize(World *w, J *auth) {
     store(b, addr);
     memcpy(b + 9, "\xef\x01\0", 3);
     t->code = dupbytes(a, b + 9, addr ? 23 : 0);
+    t->schedule = NULL;
+    t->heat = 0;
   }
 }
 // Decode one canonical RLP item and advance the input cursor.

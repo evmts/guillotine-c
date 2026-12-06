@@ -35,19 +35,32 @@ U recover(const B *hash, int parity, U r, U s) {
     return 0;
   return keccak(buf + 1, 64) & MASK;
 }
+// P-256 has cofactor one, so a point with coordinates below the field prime
+// that satisfies the curve equation is a valid public key. That skips the
+// order multiplication EC_KEY_check_key performs. The key object is reused.
 static bool p256(B *p) {
-  EC_KEY *k = EC_KEY_new_by_curve_name(NID_X9_62_prime256v1);
+  static _Thread_local EC_KEY *k;
+  static _Thread_local EC_POINT *q;
+  if (!k) {
+    k = EC_KEY_new_by_curve_name(NID_X9_62_prime256v1);
+    if (!k || !(q = EC_POINT_new(EC_KEY_get0_group(k))))
+      abort();
+  }
+  U prime = hex("ffffffff00000001000000000000000000000000fffffffffffffffffffff"
+                "fff");
+  if (load(p + 96, 32) >= prime || load(p + 128, 32) >= prime)
+    return false;
   ECDSA_SIG *s = ECDSA_SIG_new();
   BIGNUM *x = BN_bin2bn(p + 96, 32, NULL), *y = BN_bin2bn(p + 128, 32, NULL);
-  if (!k || !s || !x || !y ||
+  if (!s || !x || !y ||
       !ECDSA_SIG_set0(s, BN_bin2bn(p + 32, 32, NULL),
                       BN_bin2bn(p + 64, 32, NULL)))
     abort();
-  bool ok = EC_KEY_set_public_key_affine_coordinates(k, x, y) &&
-            ECDSA_do_verify(p, 32, s, k) == 1;
+  bool ok = EC_POINT_set_affine_coordinates(EC_KEY_get0_group(k), q, x, y,
+                                            NULL) &&
+            EC_KEY_set_public_key(k, q) && ECDSA_do_verify(p, 32, s, k) == 1;
   BN_free(x);
   BN_free(y);
-  EC_KEY_free(k);
   ECDSA_SIG_free(s);
   return ok;
 }
@@ -169,6 +182,8 @@ static pthread_once_t bn_once = PTHREAD_ONCE_INIT, kzg_once = PTHREAD_ONCE_INIT;
 static void init_bn(void) {
   if (mclBn_init(MCL_BN_SNARK1, MCLBN_COMPILED_TIME_VAR))
     abort();
+  // g2() checks the subgroup once, explicitly.
+  mclBn_verifyOrderG2(0);
 }
 static bool fp(mclBnFp *x, B *p) {
   return load(p, 32) < hex("30644e72e131a029b85045b68181585d97816a916871ca8d3c2"
@@ -209,16 +224,21 @@ static Result bn(World *w, int id, Bytes in, Gas gas, B *buf) {
     if (in.n % 192)
       return BAD;
     PAY((cheap ? 45000 : 100000) + (cheap ? 34000 : 80000) * (in.n / 192));
-    mclBnGT acc, t;
-    mclBnGT_setInt(&acc, 1);
+    // One shared Miller loop over every pair with two finite points.
+    size_t pairs = 0;
+    mclBnG1 *ps = alloc(&w->arena, (in.n / 192 + 1) * sizeof(mclBnG1));
+    mclBnG2 *qs = alloc(&w->arena, (in.n / 192 + 1) * sizeof(mclBnG2));
     for (size_t i = 0; i < in.n; i += 192) {
-      mclBnG2 q;
-      if (!g1(&a, in.p + i) || !g2(&q, in.p + i + 64))
+      if (!g1(&ps[pairs], in.p + i) || !g2(&qs[pairs], in.p + i + 64))
         return BAD;
-      mclBn_millerLoop(&t, &a, &q);
-      mclBnGT_mul(&acc, &acc, &t);
+      pairs += !mclBnG1_isZero(&ps[pairs]) && !mclBnG2_isZero(&qs[pairs]);
     }
-    mclBn_finalExp(&acc, &acc);
+    mclBnGT acc;
+    mclBnGT_setInt(&acc, 1);
+    if (pairs) {
+      mclBn_millerLoopVec(&acc, ps, qs, pairs);
+      mclBn_finalExp(&acc, &acc);
+    }
     out[31] = mclBnGT_isOne(&acc);
     return OUT(out, 32);
   }
