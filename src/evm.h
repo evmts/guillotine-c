@@ -243,7 +243,7 @@ typedef struct {
   bool readonly;
   // The account whose code runs, when the caller already resolved it.
   Account *owner;
-  // First free word of the thread's EVM stack. NULL starts at the base.
+  // Internal child stack pointer. Leave NULL for independent executions.
   U *stack;
 } Frame;
 typedef struct {

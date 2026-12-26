@@ -1,5 +1,6 @@
 #pragma once
 #include "evm.h"
+#include <ctype.h>
 #include <yyjson.h>
 typedef yyjson_val J;
 #define get yyjson_obj_get
@@ -10,6 +11,24 @@ static inline U num(J *v) {
   return yyjson_is_uint(v) ? yyjson_get_uint(v) : hex(str(v));
 }
 #define NUM(v, k) num(get(v, k))
+// Validate before calling hex()/decode(), which accept a missing value and
+// parse quantities modulo 2^256. Keep the adapters' optional 0x prefix.
+static inline bool hex_text(J *v, size_t max_digits, bool allow_empty) {
+  const char *s = str(v);
+  if (!s || strlen(s) != yyjson_get_len(v))
+    return false;
+  if (s[0] == '0' && (s[1] == 'x' || s[1] == 'X'))
+    s += 2;
+  if ((!allow_empty && !*s) || strlen(s) > max_digits)
+    return false;
+  for (; *s; s++)
+    if (!isxdigit((unsigned char)*s))
+      return false;
+  return true;
+}
+static inline bool quantity(J *v) {
+  return yyjson_is_uint(v) || hex_text(v, 64, false);
+}
 #define DATA(v, k) decode(&w->arena, str(get(v, k)))
 #define EACH(a, i, v)                                                          \
   size_t i, i##_max;                                                           \
@@ -38,6 +57,26 @@ static inline void init_account(World *w, U addr, J *obj) {
     }
   }
 }
+static inline Gas calldata_floor(int fork, Bytes data) {
+  if (fork < Prague)
+    return 0;
+  Gas floor = 21000;
+  for (size_t i = 0; i < data.n; i++)
+    floor += data.p[i] ? 40 : 10;
+  return floor;
+}
+// Call after applying any authorizations, which may change the delegation.
+static inline Account *tx_destination(World *w, U to, bool create) {
+  Account *a = account(w, to);
+  if (!create && w->fork >= Prague && a->code.n == 23 &&
+      !memcmp(a->code.p, "\xef\x01\0", 3))
+    account(w, load(a->code.p + 3, 20))->warm = true;
+  return a;
+}
+static inline J *storage_keys(J *entry) {
+  J *keys = get(entry, "storageKeys");
+  return keys ? keys : get(entry, "storage_keys");
+}
 static inline Gas prepare(World *w, U to, Bytes data, J *list, bool create) {
   int h = w->fork;
   Gas cost = 21000 + (create && h >= Homestead ? 32000 : 0);
@@ -60,9 +99,7 @@ static inline Gas prepare(World *w, U to, Bytes data, J *list, bool create) {
     Account *a = account(w, NUM(v, "address"));
     a->warm = true;
     cost += 2400;
-    J *keys = get(v, "storageKeys");
-    if (!keys)
-      keys = get(v, "storage_keys");
+    J *keys = storage_keys(v);
     EACH(keys, j, k) {
       slot(w, a, num(k))->warm = true;
       cost += 1900;

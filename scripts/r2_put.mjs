@@ -1,26 +1,20 @@
 #!/usr/bin/env node
-// Upload a file to a cfbox signed R2 URL (single PUT for <= 48 MiB, multipart PUT above).
-import { openSync, readSync, closeSync, statSync } from "node:fs";
-
-const [file, url] = process.argv.slice(2);
-if (!file || !url) {
-  console.error("Usage: node r2_put.mjs <file> <signed-url>");
-  process.exit(2);
-}
+// Upload a file to a cfbox signed R2 URL (single PUT up to one part).
+import fs from "node:fs";
+import { pathToFileURL } from "node:url";
 
 const PART = 32 * 1024 * 1024;
-const size = statSync(file).size;
-const fd = openSync(file, "r");
-const readChunk = (offset, len) => {
+
+function readChunk(io, fd, offset, len) {
   const buf = Buffer.allocUnsafe(len);
   let pos = 0;
   while (pos < len) {
-    const n = readSync(fd, buf, pos, len - pos, offset + pos);
-    if (n === 0) break;
+    const n = io.readSync(fd, buf, pos, len - pos, offset + pos);
+    if (n === 0) throw new Error(`Unexpected EOF at byte ${offset + pos}`);
     pos += n;
   }
-  return pos === len ? buf : buf.subarray(0, pos);
-};
+  return buf;
+}
 
 async function req(method, target, body, headers = {}) {
   for (let i = 1; ; i++) {
@@ -36,41 +30,54 @@ async function req(method, target, body, headers = {}) {
   }
 }
 
-try {
-  const t0 = Date.now();
-  if (size <= PART) {
-    const r = await req("PUT", url, readChunk(0, size));
-    console.log(`Uploaded ${(size / 1048576).toFixed(1)} MiB in ${((Date.now() - t0) / 1000).toFixed(1)}s: ${await r.text()}`);
-  } else {
+export async function upload(file, url, { io = fs, request = req, partSize = PART } = {}) {
+  const fd = io.openSync(file, "r");
+  try {
+    const { size } = io.fstatSync(fd);
+    const chunk = (offset, len) => readChunk(io, fd, offset, len);
+    if (size <= partSize) {
+      const response = await request("PUT", url, chunk(0, size));
+      return { size, message: await response.text() };
+    }
     const sep = url.includes("?") ? "&" : "?";
-    const { uploadId } = await (await req("POST", `${url}${sep}mpu=create`)).json();
-    const total = Math.ceil(size / PART);
+    const { uploadId } = await (await request("POST", `${url}${sep}mpu=create`)).json();
+    const target = `${url}${sep}mpu=${encodeURIComponent(uploadId)}`;
+    const total = Math.ceil(size / partSize);
     const done = [];
-    let next = 0;
-    await Promise.all(
-      Array.from({ length: Math.min(4, total) }, async () => {
-        while (next < total) {
+    let next = 0, failure;
+    async function worker() {
+      try {
+        while (!failure && next < total) {
           const idx = next++;
-          const offset = idx * PART;
-          const len = Math.min(PART, size - offset);
-          const r = await req(
-            "PUT",
-            `${url}${sep}mpu=${encodeURIComponent(uploadId)}&part=${idx + 1}`,
-            readChunk(offset, len),
-          );
+          const offset = idx * partSize;
+          const len = Math.min(partSize, size - offset);
+          const r = await request("PUT", `${target}&part=${idx + 1}`, chunk(offset, len));
           done.push(await r.json());
         }
-      }),
-    );
+      } catch (error) {
+        failure ??= error || new Error("Multipart upload failed");
+      }
+    }
+    // Stop issuing parts on the first error and drain every pending request
+    // before closing the descriptor. cfbox exposes no documented abort here.
+    await Promise.all(Array.from({ length: Math.min(4, total) }, worker));
+    if (failure) throw failure;
     done.sort((a, b) => a.partNumber - b.partNumber);
-    const fin = await req(
-      "POST",
-      `${url}${sep}mpu=${encodeURIComponent(uploadId)}&complete`,
-      JSON.stringify(done),
-      { "content-type": "application/json" },
-    );
-    console.log(`Uploaded ${(size / 1048576).toFixed(1)} MiB (${total} parts) in ${((Date.now() - t0) / 1000).toFixed(1)}s: ${await fin.text()}`);
+    const fin = await request("POST", `${target}&complete`, JSON.stringify(done),
+                              { "content-type": "application/json" });
+    return { size, message: await fin.text() };
+  } finally {
+    io.closeSync(fd);
   }
-} finally {
-  closeSync(fd);
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  const [file, url] = process.argv.slice(2);
+  if (!file || !url) {
+    console.error("Usage: node r2_put.mjs <file> <signed-url>");
+    process.exit(2);
+  }
+  const t0 = Date.now();
+  const { size, message } = await upload(file, url);
+  console.log(`Uploaded ${(size / 1048576).toFixed(1)} MiB in ${((Date.now() - t0) / 1000).toFixed(1)}s: ${message}`);
 }

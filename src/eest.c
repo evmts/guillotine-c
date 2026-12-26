@@ -18,14 +18,30 @@ static const char *forks[] = {"Frontier",
                               "Prague",
                               "Osaka"};
 static U blobfee(int h, U excess) {
-  U d = h >= Prague ? 5007716 : 3338477, total = 0, term = d;
-  for (unsigned i = 1; term; i++) {
-    if (excess && term > divide(~(U)0, excess, false))
-      return ~(U)0;
-    total += term;
-    term = divide(term * excess, d * i, false);
+  if (!excess)
+    return 1;
+  // EIP-4844 floors after each division. Even the undivided sum can be
+  // wider than a word while the final fee still fits.
+  unsigned long d = h >= Prague ? 5007716 : 3338477;
+  mpz_t x, total, term, bound;
+  mpz_inits(x, total, term, bound, NULL);
+  mpz_import(x, 1, 1, sizeof(excess), 0, 0, &excess);
+  mpz_set_ui(term, d);
+  mpz_mul_2exp(bound, term, 256);
+  for (unsigned long i = 1; mpz_sgn(term); i++) {
+    mpz_add(total, total, term);
+    if (mpz_cmp(total, bound) >= 0)
+      break;
+    mpz_mul(term, term, x);
+    mpz_fdiv_q_ui(term, term, d * i);
   }
-  return divide(total, d, false);
+  U fee = ~(U)0;
+  if (mpz_cmp(total, bound) < 0) {
+    mpz_fdiv_q_ui(total, total, d);
+    mpz_export(&fee, NULL, 1, sizeof(fee), 0, 0, total);
+  }
+  mpz_clears(x, total, term, bound, NULL);
+  return fee;
 }
 static void authorize(World *w, J *auth) {
   Arena *a = &w->arena;
@@ -79,31 +95,92 @@ static bool item(Bytes *src, Bytes *out, bool list) {
       return false;
     skip += k;
   }
-  if (n > src->n - skip)
+  if (n > src->n - skip || (tag == 0x81 && src->p[1] < 0x80))
     return false;
   *out = SPAN(src->p + skip, n);
   src->p += skip + n;
   src->n -= skip + n;
   return true;
 }
-static bool signed_by(World *w, J *post, int type, U sender) {
-  Bytes raw = decode(&w->arena, str(get(post, "txbytes"))), fields;
-  if (type) {
-    if (!raw.n || *raw.p != type)
-      return false;
-    raw.p++;
-    raw.n--;
-  }
-  if (!item(&raw, &fields, true) || raw.n)
+// Width zero denotes a minimally encoded integer. Addresses, hashes and
+// storage keys are byte strings of a fixed width, including leading zeroes.
+static bool field(Bytes *fields, U value, size_t width) {
+  Bytes x;
+  return item(fields, &x, false) &&
+         (width ? x.n == width : x.n <= 32 && (!x.n || x.p[0])) &&
+         load(x.p, x.n) == value;
+}
+static bool json_field(Bytes *fields, J *obj, const char *key, size_t width) {
+  J *v = get(obj, key);
+  return quantity(v) && field(fields, num(v), width);
+}
+static bool access_list(Bytes *fields, J *list) {
+  Bytes entries;
+  if (!item(fields, &entries, true))
     return false;
-  B *start = fields.p;
-  int n = type == 0 ? 6 : type == 1 ? 8 : type == 2 ? 9 : type == 3 ? 11 : 10;
-  for (int i = 0; i < n; i++) {
-    Bytes tmp;
-    if (!fields.n || !item(&fields, &tmp, *fields.p >= 192))
+  EACH(list, i, v) {
+    Bytes entry, keys;
+    if (!item(&entries, &entry, true) || !json_field(&entry, v, "address", 20) ||
+        !item(&entry, &keys, true) || entry.n)
+      return false;
+    J *json = storage_keys(v);
+    if (!yyjson_is_arr(json))
+      return false;
+    EACH(json, j, key) {
+      if (!quantity(key) || !field(&keys, num(key), 32))
+        return false;
+    }
+    if (keys.n)
       return false;
   }
-  Bytes signing = SPAN(start, (size_t)(fields.p - start));
+  return !entries.n;
+}
+static bool signed_fields(Bytes *fields, J *tx, int type, U chain, J *list,
+                          U limit, U value, Bytes data, bool create) {
+  if ((type && !field(fields, chain, 0)) || !json_field(fields, tx, "nonce", 0))
+    return false;
+  if (type >= 2) {
+    if (!json_field(fields, tx, "maxPriorityFeePerGas", 0) ||
+        !json_field(fields, tx, "maxFeePerGas", 0))
+      return false;
+  } else if (!json_field(fields, tx, "gasPrice", 0))
+    return false;
+  Bytes input;
+  if (!field(fields, limit, 0) ||
+      !(create ? field(fields, 0, 0) : json_field(fields, tx, "to", 20)) ||
+      !field(fields, value, 0) || !item(fields, &input, false) ||
+      input.n != data.n || (data.n && memcmp(input.p, data.p, data.n)) ||
+      (type && !access_list(fields, list)))
+    return false;
+  if (type == 3) {
+    Bytes hashes;
+    if (!json_field(fields, tx, "maxFeePerBlobGas", 0) ||
+        !item(fields, &hashes, true))
+      return false;
+    EACH(get(tx, "blobVersionedHashes"), i, hash) {
+      if (!quantity(hash) || !field(&hashes, num(hash), 32))
+        return false;
+    }
+    return !hashes.n;
+  }
+  if (type == 4) {
+    Bytes auth;
+    if (!item(fields, &auth, true))
+      return false;
+    EACH(get(tx, "authorizationList"), i, v) {
+      Bytes entry;
+      if (!item(&auth, &entry, true) || !json_field(&entry, v, "chainId", 0) ||
+          !json_field(&entry, v, "address", 20) ||
+          !json_field(&entry, v, "nonce", 0) || !json_field(&entry, v, "v", 0) ||
+          !json_field(&entry, v, "r", 0) || !json_field(&entry, v, "s", 0) ||
+          entry.n)
+        return false;
+    }
+    return !auth.n;
+  }
+  return true;
+}
+static bool signed_by(World *w, Bytes signing, Bytes fields, int type, U sender) {
   U vrs[3];
   for (int i = 0; i < 3; i++) {
     Bytes x;
@@ -144,20 +221,62 @@ static bool signed_by(World *w, J *post, int type, U sender) {
   return sender && sender == recover(hash, v, vrs[1], vrs[2]);
 }
 #define REJECT(x) return "TransactionException." #x
+static bool variant(J *idx, const char *name, J *array, size_t *out) {
+  J *v = get(idx, name);
+  if (!yyjson_is_arr(array) || !yyjson_is_uint(v) ||
+      yyjson_get_uint(v) >= countof(array))
+    return false;
+  *out = yyjson_get_uint(v);
+  return true;
+}
 static const char *transaction(World *w, J *tx, J *post) {
   int h = w->fork;
   J *idx = get(post, "indexes");
-  size_t i = NUM(idx, "data");
+  size_t i, g, v;
+  if (!variant(idx, "data", get(tx, "data"), &i) ||
+      !variant(idx, "gas", get(tx, "gasLimit"), &g) ||
+      !variant(idx, "value", get(tx, "value"), &v))
+    return "fixture: invalid indexes";
+  if (!hex_text(at(get(tx, "data"), i), SIZE_MAX, true) ||
+      !quantity(at(get(tx, "value"), v)) ||
+      !quantity(at(get(tx, "gasLimit"), g)))
+    return "fixture: invalid transaction variant";
   Bytes data = decode(&w->arena, str(at(get(tx, "data"), i)));
-  U value = num(at(get(tx, "value"), NUM(idx, "value"))),
-    limit = num(at(get(tx, "gasLimit"), NUM(idx, "gas")));
+  U value = num(at(get(tx, "value"), v)),
+    limit = num(at(get(tx, "gasLimit"), g));
   J *list = at(get(tx, "accessLists"), i), *auth = get(tx, "authorizationList"),
     *blobs = get(tx, "blobVersionedHashes");
+  if ((get(tx, "accessLists") && !yyjson_is_null(list) && !yyjson_is_arr(list)) ||
+      (auth && !yyjson_is_arr(auth)) || (blobs && !yyjson_is_arr(blobs)) ||
+      (auth && blobs))
+    return "fixture: invalid transaction lists";
   int type = auth                      ? 4
              : blobs                   ? 3
              : get(tx, "maxFeePerGas") ? 2
              : yyjson_is_arr(list)     ? 1
                                        : 0;
+  J *to_field = get(tx, "to");
+  const char *recipient = str(to_field);
+  bool create = !to_field || yyjson_is_null(to_field) ||
+                (recipient && (!*recipient || !strcmp(recipient, "0x")));
+  if (get(tx, "chainId") && !quantity(get(tx, "chainId")))
+    return "fixture: invalid chainId";
+  U chain = get(tx, "chainId") ? NUM(tx, "chainId") : w->chain;
+  if (!hex_text(get(post, "txbytes"), SIZE_MAX, false))
+    return "fixture: invalid txbytes";
+  Bytes raw = decode(&w->arena, str(get(post, "txbytes"))), fields;
+  if (type) {
+    if (*raw.p != type)
+      return "fixture: txbytes type mismatch";
+    raw.p++;
+    raw.n--;
+  }
+  if (!item(&raw, &fields, true) || raw.n)
+    return "fixture: invalid txbytes envelope";
+  B *start = fields.p;
+  if (!signed_fields(&fields, tx, type, chain, list, limit, value, data, create))
+    return "fixture: txbytes field mismatch";
+  Bytes signing = SPAN(start, (size_t)(fields.p - start));
   if (type == 4 && h < Prague)
     REJECT(TYPE_4_TX_PRE_FORK);
   if (type == 3 && h < Cancun)
@@ -166,14 +285,13 @@ static const char *transaction(World *w, J *tx, J *post) {
     REJECT(TYPE_2_TX_PRE_FORK);
   if (type == 1 && h < Berlin)
     REJECT(TYPE_1_TX_PRE_FORK);
-  if (get(tx, "chainId") && NUM(tx, "chainId") != w->chain)
+  if (chain != w->chain)
     REJECT(INVALID_CHAINID);
   w->origin = NUM(tx, "sender");
-  if (!signed_by(w, post, type, w->origin))
+  if (!signed_by(w, signing, fields, type, w->origin))
     REJECT(INVALID_SIGNATURE_VRS);
   Account *sender = account(w, w->origin);
   U to = NUM(tx, "to");
-  bool create = !str(get(tx, "to")) || strlen(str(get(tx, "to"))) < 3;
   if (create)
     to = create_address(w->origin, sender->nonce);
   if (auth && create)
@@ -223,16 +341,11 @@ static const char *transaction(World *w, J *tx, J *post) {
     }
   }
   Gas intrinsic = prepare(w, to, data, list, create) + 25000 * countof(auth),
-      floor = 0;
+      floor = calldata_floor(h, data);
   if (limit < (U)intrinsic)
     REJECT(INTRINSIC_GAS_TOO_LOW);
-  if (h >= Prague) {
-    floor = 21000;
-    for (size_t j = 0; j < data.n; j++)
-      floor += data.p[j] ? 40 : 10;
-    if (limit < (U)floor)
-      REJECT(INTRINSIC_GAS_BELOW_FLOOR_GAS_COST);
-  }
+  if (limit < (U)floor)
+    REJECT(INTRINSIC_GAS_BELOW_FLOOR_GAS_COST);
   if (sender->balance < value ||
       max > divide(sender->balance - value, limit, false) ||
       (bg &&
@@ -243,10 +356,7 @@ static const char *transaction(World *w, J *tx, J *post) {
   sender->exists = true;
   if (auth)
     authorize(w, auth);
-  Account *t = account(w, to);
-  if (!create && h >= Prague && t->code.n == 23 &&
-      !memcmp(t->code.p, "\xef\x01\0", 3))
-    account(w, load(t->code.p + 3, 20))->warm = true;
+  Account *t = tx_destination(w, to, create);
   Frame f = {.self = t,
              .caller = w->origin,
              .value = value,
@@ -272,6 +382,11 @@ static const char *filter = "";
 static atomic_size_t cursor, passed, failed, errors;
 static int visit(const char *path, const struct stat *st, int type) {
   (void)st;
+  if (type == FTW_DNR || type == FTW_NS) {
+    fprintf(stderr, "%s: cannot %s\n", path,
+            type == FTW_DNR ? "read directory" : "stat entry");
+    return 1;
+  }
   size_t n = strlen(path);
   if (type == FTW_F && n > 5 && !strcmp(path + n - 5, ".json")) {
     if (files % 1024 == 0) {
@@ -293,6 +408,8 @@ static U fixture_block_hash(void *host, uint64_t number) {
   return keccak(buf, n);
 }
 static bool matches(const char *want, const char *ex) {
+  if (ex && !strncmp(ex, "fixture:", 8))
+    return false;
   if (!ex || !want)
     return ex == want;
   size_t len = strlen(ex);
@@ -348,11 +465,26 @@ static void *worker(void *arg) {
       errors++;
       continue;
     }
-    OBJECT(yyjson_doc_get_root(doc), i, key, t) {
+    J *root = yyjson_doc_get_root(doc);
+    if (!yyjson_obj_size(root)) {
+      if (strstr(paths[x], filter)) {
+        fprintf(stderr, "%s: expected nonempty fixture object\n", paths[x]);
+        errors++;
+      }
+      yyjson_doc_free(doc);
+      continue;
+    }
+    OBJECT(root, i, key, t) {
       const char *name = str(key);
       if (!strstr(name, filter) && !strstr(paths[x], filter))
         continue;
-      OBJECT(get(t, "post"), j, k, posts) {
+      J *post = get(t, "post");
+      if (!yyjson_obj_size(post)) {
+        fprintf(stderr, "%s: %s: expected nonempty post object\n", paths[x], name);
+        errors++;
+        continue;
+      }
+      OBJECT(post, j, k, posts) {
         if (!strcmp(str(k), "Amsterdam"))
           continue;
         int h = 0;
@@ -363,7 +495,22 @@ static void *worker(void *arg) {
           fprintf(stderr, "unknown fork %s\n", str(k));
           continue;
         }
-        EACH(posts, l, p) { run(t, p, h, name, l); }
+        if (!countof(posts) || !yyjson_is_obj(get(t, "env")) ||
+            !yyjson_is_obj(get(t, "pre")) || !yyjson_is_obj(get(t, "transaction"))) {
+          fprintf(stderr, "%s: %s: invalid %s fixture or post array\n",
+                  paths[x], name, str(k));
+          errors++;
+          continue;
+        }
+        EACH(posts, l, p) {
+          if (!yyjson_is_obj(p)) {
+            fprintf(stderr, "%s: %s: invalid %s post #%zu\n",
+                    paths[x], name, str(k), l);
+            errors++;
+            continue;
+          }
+          run(t, p, h, name, l);
+        }
       }
     }
     yyjson_doc_free(doc);
@@ -385,7 +532,12 @@ int main(int argc, char **argv) {
     else
       return 2;
   }
-  if (!dir || n < 1 || n > 256 || ftw(dir, visit, 32))
+  if (!dir || n < 1 || n > 256)
+    return 2;
+  int walk = ftw(dir, visit, 32);
+  if (walk < 0)
+    perror(dir);
+  if (walk)
     return 2;
   pthread_attr_t attr;
   if (pthread_attr_init(&attr) || pthread_attr_setstacksize(&attr, 32 << 20))

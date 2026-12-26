@@ -1,0 +1,5 @@
+cmake_minimum_required(VERSION 3.20)
+project(consumer C)
+add_subdirectory(../.. guillotine EXCLUDE_FROM_ALL)
+add_executable(consumer main.c)
+target_link_libraries(consumer PRIVATE evm)

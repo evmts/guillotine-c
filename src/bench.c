@@ -12,7 +12,66 @@ static int cmp(const void *a, const void *b) {
   uint64_t x = *(const uint64_t *)a, y = *(const uint64_t *)b;
   return (x > y) - (x < y);
 }
-static Frame setup(World *w, J *root, World *cache) {
+static bool optional_number(J *obj, const char *key) {
+  J *v = get(obj, key);
+  return !v || quantity(v);
+}
+static bool workload(J *root, Gas *limit) {
+  J *tx = get(root, "tx"), *accounts = get(root, "accounts"),
+    *b = get(root, "block");
+  const char *fork = str(get(root, "hardfork"));
+  if (!str(get(root, "name")) || !fork ||
+      (strcmp(fork, "CANCUN") && strcmp(fork, "OSAKA") && strcmp(fork, "PRAGUE")) ||
+      !yyjson_is_obj(tx) || !yyjson_is_arr(accounts) ||
+      !quantity(get(tx, "caller")) || !quantity(get(tx, "to")) ||
+      !quantity(get(tx, "gas_limit")) || !optional_number(tx, "gas_price") ||
+      !optional_number(tx, "value") ||
+      (get(tx, "input") && !hex_text(get(tx, "input"), SIZE_MAX, true)))
+    return false;
+  U gas = NUM(tx, "gas_limit");
+  if (gas > INT64_MAX)
+    return false;
+  *limit = (Gas)gas;
+  if (b && (!yyjson_is_obj(b) || !optional_number(b, "chain_id") ||
+            !optional_number(b, "timestamp") || !optional_number(b, "number") ||
+            !optional_number(b, "gas_limit") || !optional_number(b, "coinbase") ||
+            !optional_number(b, "basefee") || !optional_number(b, "prevrandao")))
+    return false;
+  J *list = get(tx, "access_list");
+  if (list && !yyjson_is_arr(list))
+    return false;
+  EACH(list, l, entry) {
+    J *keys = storage_keys(entry);
+    if (!quantity(get(entry, "address")) || (keys && !yyjson_is_arr(keys)))
+      return false;
+    EACH(keys, k, key) {
+      if (!quantity(key))
+        return false;
+    }
+  }
+  EACH(accounts, i, a) {
+    if (!quantity(get(a, "address")) || !optional_number(a, "nonce") ||
+        !optional_number(a, "balance") ||
+        (get(a, "code") && !hex_text(get(a, "code"), SIZE_MAX, true)))
+      return false;
+    J *storage = get(a, "storage");
+    if (yyjson_is_obj(storage)) {
+      OBJECT(storage, j, key, value) {
+        if (!quantity(key) || !quantity(value))
+          return false;
+      }
+    } else if (storage) {
+      if (!yyjson_is_arr(storage))
+        return false;
+      EACH(storage, j, pair) {
+        if (countof(pair) != 2 || !quantity(at(pair, 0)) || !quantity(at(pair, 1)))
+          return false;
+      }
+    }
+  }
+  return true;
+}
+static Frame setup(World *w, J *root, World *cache, Gas limit) {
   J *tx = get(root, "tx"), *b = get(root, "block");
   w->fork = !strcmp(str(get(root, "hardfork")), "CANCUN")   ? Cancun
             : !strcmp(str(get(root, "hardfork")), "PRAGUE") ? Prague
@@ -36,15 +95,17 @@ static Frame setup(World *w, J *root, World *cache) {
     code_hash(dst);
     if (cache) {
       Account *src = account(cache, addr);
-      dst->schedule = src->schedule;
-      dst->heat = src->heat;
+      if (!src->created) {
+        dst->schedule = src->schedule;
+        dst->heat = src->heat;
+      }
     }
   }
   U to = NUM(tx, "to");
   Bytes data = DATA(tx, "input");
-  Gas gas = NUM(tx, "gas_limit");
-  gas -= prepare(w, to, data, get(tx, "access_list"), false);
-  return (Frame){.self = account(w, to),
+  Gas intrinsic = prepare(w, to, data, get(tx, "access_list"), false);
+  Gas gas = limit < calldata_floor(w->fork, data) ? -1 : limit - intrinsic;
+  return (Frame){.self = tx_destination(w, to, false),
                  .caller = w->origin,
                  .input = data,
                  .value = NUM(tx, "value"),
@@ -53,13 +114,9 @@ static Frame setup(World *w, J *root, World *cache) {
 static Result settle(World *w, Frame f, Gas limit, Result r) {
   Gas used = limit - r.gas;
   used -= MIN(w->refund, used / 5);
-  if (w->fork >= Prague) {
-    Gas floor = 21000;
-    for (size_t i = 0; i < f.input.n; i++)
-      floor += f.input.p[i] ? 40 : 10;
-    if (floor > used)
-      used = floor;
-  }
+  Gas floor = calldata_floor(w->fork, f.input);
+  if (floor > used)
+    used = floor;
   r.gas = limit - used;
   return r;
 }
@@ -76,22 +133,21 @@ static Result observed(World *w, Frame f, Gas limit) {
 static Result prime(World *cache, J *root, Gas limit, bool cold,
                     Result (*call)(World *, Frame, Gas),
                     Schedule *(*compile)(Arena *, Bytes, int)) {
-  Frame f = setup(cache, root, NULL);
+  Frame f = setup(cache, root, NULL, limit);
   Result ref = call(cache, f, limit);
-  // Warm runs keep schedules across samples. Give every contract the
-  // transaction ran a schedule, then repeat the transaction untimed until
-  // each region it executes has reached the compile threshold.
+  // Only initial account code persists across samples. Initcode and deployed
+  // code start fresh on each replay, including in warm mode.
 #ifdef FORCE_TIER0
   (void)compile;
 #else
   for (int j = 0; j < 1024; j++)
     for (Account *a = cache->accounts[j]; a; a = a->next)
-      if (a->heat && !a->schedule)
+      if (!a->created && a->heat && !a->schedule)
         a->schedule = compile(&cache->arena, a->code, cache->fork);
 #endif
   for (int i = 0; !cold && i < HOT_VISITS; i++) {
     World world = {0};
-    Frame frame = setup(&world, root, cache);
+    Frame frame = setup(&world, root, cache, limit);
     call(&world, frame, limit);
     clear(&world.arena);
   }
@@ -109,7 +165,7 @@ static int run_trace(FILE *out, J *root, const char *mode, bool cold,
   Result timed = {0};
   if (profile) {
     prime(&cache, root, limit, cold, call, compile_code);
-    Frame f = setup(&world, root, cold ? NULL : &cache);
+    Frame f = setup(&world, root, cold ? NULL : &cache, limit);
     uint64_t start = now();
     timed = call(&world, f, limit);
     wall = now() - start;
@@ -118,14 +174,14 @@ static int run_trace(FILE *out, J *root, const char *mode, bool cold,
   World replay = {0}, instrumented = {0};
   if (profile && !cold)
     prime(&instrumented, root, limit, false, observed, traced_compile);
-  Frame f = setup(&replay, root, profile && !cold ? &instrumented : NULL);
+  Frame f = setup(&replay, root, profile && !cold ? &instrumented : NULL, limit);
   trace_start(profile ? NULL : out);
   Result r = observed(&replay, f, limit);
   int rc = 0;
   World raw = {0};
   if (profile) {
     trace_raw();
-    Frame plain = setup(&raw, root, NULL);
+    Frame plain = setup(&raw, root, NULL, limit);
     Result logical = observed(&raw, plain, limit);
     if (!same_result(logical, r) || !same_result(timed, r)) {
       fprintf(stderr, "inconsistent profile execution\n");
@@ -187,16 +243,17 @@ int main(int argc, char **argv) {
   if (!path || (!cold && strcmp(mode, "warm")) || min < 1 || max < min)
     return 2;
   yyjson_doc *doc = yyjson_read_file(path, 0, NULL, NULL);
-  if (!doc)
+  if (!doc) {
+    fprintf(stderr, "cannot parse workload %s\n", path);
     return 2;
+  }
   J *root = yyjson_doc_get_root(doc);
-  if (!str(get(root, "name")) || !str(get(root, "hardfork")) ||
-      !get(root, "tx") || !get(root, "accounts"))
+  Gas limit;
+  if (!workload(root, &limit)) {
+    fprintf(stderr, "invalid workload %s: check accounts, tx and gas_limit\n", path);
+    yyjson_doc_free(doc);
     return 2;
-  const char *fork = str(get(root, "hardfork"));
-  if (strcmp(fork, "CANCUN") && strcmp(fork, "OSAKA") && strcmp(fork, "PRAGUE"))
-    return 2;
-  Gas limit = NUM(get(root, "tx"), "gas_limit");
+  }
   if (destination) {
     FILE *out = !strcmp(destination, "-") ? stdout : fopen(destination, "w");
     if (!out) {
@@ -220,7 +277,7 @@ int main(int argc, char **argv) {
   uint64_t total = 0;
   for (long i = -warm; i < max; i++) {
     World world = {0};
-    Frame frame = setup(&world, root, cold ? NULL : &cache);
+    Frame frame = setup(&world, root, cold ? NULL : &cache, limit);
     uint64_t start = now();
     Result r = call(&world, frame, limit);
     uint64_t dt = now() - start;

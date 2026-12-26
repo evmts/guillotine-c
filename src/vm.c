@@ -741,7 +741,12 @@ Result invoke(World *w, Frame f, U target, int op) {
       from->balance -= f.value;
       a->balance += f.value;
     }
-    if (create || a->exists || f.value || w->fork < Spurious)
+    // EIP-161's historical exception: a zero-value call to the existing
+    // empty RIPEMD account leaves it touched even if the caller reverts.
+    if (!create && !f.value && w->fork >= Spurious && a->addr == 3 &&
+        a->exists && empty(a))
+      a->touched = true;
+    else if (create || a->exists || f.value || w->fork < Spurious)
       touch(w, a);
   }
   Result r;
@@ -754,8 +759,12 @@ Result invoke(World *w, Frame f, U target, int op) {
       f.owner = NULL;
     else {
       Account *t = f.owner ? f.owner : account(w, target);
-      if (delegated(w, t))
+      if (delegated(w, t)) {
         t = account(w, load(t->code.p + 3, 20));
+        // EIP-7702 resolves an active precompile to empty execution code.
+        if (pre_id(w->fork, t->addr))
+          return (Result){1, f.gas, {0}};
+      }
       f.code = t->code;
       f.owner = t;
     }
@@ -784,18 +793,37 @@ Result invoke(World *w, Frame f, U target, int op) {
   }
   return r;
 }
-// One region per thread holds the EVM stacks of every nested frame. A child
-// frame starts one word above its parent's stack pointer. Pages are committed
-// on first touch and stay hot for later transactions.
+// EVM children share their parent's region. An independent execution from a
+// host callback borrows a temporary region while the thread's cache is busy.
 enum { STACK_WORDS = 1025 * 1025 + 64 };
+static pthread_key_t stack_key;
+static pthread_once_t stack_once = PTHREAD_ONCE_INIT;
 static _Thread_local U *stacks;
+static _Thread_local bool stack_busy;
+static void unmap_stack(void *p) {
+  if (munmap(p, STACK_WORDS * sizeof(U)))
+    abort();
+  if (p == stacks)
+    stacks = NULL;
+}
+static void init_stack_key(void) {
+  if (pthread_key_create(&stack_key, unmap_stack))
+    abort();
+}
 static __attribute__((noinline)) U *stack_region(void) {
-  if (!stacks) {
-    stacks = mmap(NULL, STACK_WORDS * sizeof(U), PROT_READ | PROT_WRITE,
-                  MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
-    if (stacks == MAP_FAILED)
+  if (!stacks || stack_busy) {
+    U *p = mmap(NULL, STACK_WORDS * sizeof(U), PROT_READ | PROT_WRITE,
+                MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+    if (p == MAP_FAILED)
       abort();
+    if (stack_busy)
+      return p;
+    if (pthread_once(&stack_once, init_stack_key) ||
+        pthread_setspecific(stack_key, p))
+      abort();
+    stacks = p;
   }
+  stack_busy = true;
   return stacks;
 }
 // Memory buffers are reused across sibling calls.
@@ -1121,7 +1149,8 @@ H(t0_next);
         FAIL;                                                                  \
       c->proven[to_ & 15] = (uint32_t)(to_ + 1);                               \
     }                                                                          \
-    if (++*c->heat >= c->threshold && c->code.n <= MAX_SCHEDULED) {            \
+    if (c->threshold != UINT32_MAX && ++*c->heat >= c->threshold &&           \
+        c->code.n <= MAX_SCHEDULED) {                                          \
       adopt(c);                                                                \
       LAND(to_, false);                                                        \
     }                                                                          \
@@ -1977,13 +2006,16 @@ Result execute(World *w, Frame f) {
   c->heat = c->owner ? &c->owner->heat : &c->local_heat;
 #if defined(FORCE_TIER1)
   c->threshold = 0;
+  if (f.code.n > MAX_SCHEDULED)
+    fprintf(stderr, "FORCE_TIER1: %zu-byte code exceeds %d, using Tier 0\n",
+            f.code.n, MAX_SCHEDULED);
 #elif defined(FORCE_TIER0)
   c->threshold = UINT32_MAX;
 #else
   c->threshold = (uint32_t)(c->code.n >> HEAT_SHIFT);
 #endif
   OBSERVE(if (trace.steps || trace.raw) c->threshold = UINT32_MAX);
-  if (c->code.n <= MAX_SCHEDULED) {
+  if (c->threshold != UINT32_MAX && c->code.n <= MAX_SCHEDULED) {
     if ((c->owner && c->owner->schedule) || *c->heat >= c->threshold)
       adopt(c);
     else
@@ -2003,6 +2035,12 @@ Result execute(World *w, Frame f) {
     }
   }
   start(c, ip, c->stack - 1, f.gas, 0, 0, 0, 0);
+  if (!f.stack) {
+    if (c->stack - 1 == stacks)
+      stack_busy = false;
+    else
+      unmap_stack(c->stack - 1);
+  }
   scratch->next = w->spare;
   w->spare = scratch;
   return c->r;

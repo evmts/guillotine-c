@@ -1,12 +1,17 @@
 """Canonical CLI checks. Run in cf_run.sh after building the benchmark."""
 from collections import Counter
 import json
+import os
 from pathlib import Path
 import re
 import subprocess
 from tempfile import TemporaryDirectory
 
-BENCH = "./build/guillotine-c-bench"
+BUILD = Path(os.getenv("BUILD_DIR", "build"))
+BENCH = BUILD / "guillotine-c-bench"
+CACHE = (BUILD / "CMakeCache.txt").read_text().splitlines()
+TIER0 = "FORCE_TIER0:BOOL=ON" in CACHE
+TIER1 = "FORCE_TIER1:BOOL=ON" in CACHE
 COUNTERS = """wall_ns total_evm_ops total_dispatches tier0_ops tier1_ops
 tier_promotions blocks_compiled compile_ns jumpdest_proofs sload_count sstore_count
 tload_count tstore_count keccak_count call_count create_count log_count""".split()
@@ -52,6 +57,12 @@ def check(folder, code, child=None, *, file=False):
             assert type(profile[k]) is int and profile[k] >= 0
         assert profile["tier0_ops"] + profile["tier1_ops"] == len(steps)
         assert profile["total_evm_ops"] == len(steps)
+        if TIER0 or len(code) > 2 * 49152:
+            assert profile["tier0_ops"] == len(steps)
+            assert not profile["blocks_compiled"] and not profile["top_fusions"]
+        elif TIER1:
+            assert profile["tier1_ops"] == len(steps)
+        assert len(dict(profile["top_fusions"])) == len(profile["top_fusions"])
         for k in ("top_opcodes", "top_fusions", "top_trigrams"):
             rows = profile[k]
             assert all(isinstance(n, str) and type(v) is int and v > 0 for n, v in rows)
@@ -61,8 +72,70 @@ def check(folder, code, child=None, *, file=False):
     return steps, profile
 
 
+def admission(folder):
+    work = {"name": "admission", "hardfork": "PRAGUE",
+            "accounts": [{"address": "0x111", "code": "0x00"}],
+            "tx": {"caller": "0x123", "to": "0x111", "input": "0x01"}}
+    path = folder / "admission.json"
+    tx = work["tx"]
+
+    def run(mode="warm", flag=None, invalid=False):
+        path.write_text(json.dumps(work))
+        args = [BENCH, "--workload", path, "--mode", mode, "--warmup", "0",
+                "--min-samples", "1", "--max-samples", "1", "--target-ms", "0"]
+        if flag:
+            args.extend([flag, "-"])
+        p = subprocess.run(args, capture_output=True)
+        if invalid:
+            assert p.returncode == 2 and b"invalid workload" in p.stderr and not p.stdout
+            return
+        assert p.returncode == 0, p.stderr
+        return json.loads(p.stdout.splitlines()[-1])
+
+    for fork in ("PRAGUE", "OSAKA"):
+        work["hardfork"] = fork
+        for limit in (21015, 21016, 21039, 21040):
+            tx["gas_limit"] = limit
+            for flag in (None, "--trace", "--trace-profile"):
+                row = run(flag=flag)
+                assert row["success"] == (limit >= 21040) and row["gas_used"] == limit
+                if flag:
+                    assert row.get("steps", row.get("total_evm_ops")) == int(limit >= 21040)
+    work["hardfork"] = "CANCUN"
+    tx["gas_limit"] = 21016
+    assert run()["success"]
+    tx.pop("input")
+    for limit in (0, 21000, (1 << 63) - 1, "0x7fffffffffffffff"):
+        tx["gas_limit"] = limit
+        row = run()
+        assert row["success"] == bool(limit) and row["gas_used"] == (21000 if limit else 0)
+    for bad in (-1, 1.5, True, None, {}, 1 << 63, (1 << 64) - 1,
+                "0xffffffffffffffff", "0x1" + "0"*64, "0x", "bad gas"):
+        tx["gas_limit"] = bad
+        run(invalid=True)
+    tx["gas_limit"] = 30000
+    for obj, key, bad in ((work, "accounts", {}), (work, "tx", []),
+                          (tx, "to", None), (tx, "caller", None),
+                          (tx, "gas_limit", None), (work["accounts"][0], "code", 7)):
+        old = obj.pop(key)
+        if bad is not None:
+            obj[key] = bad
+        run(invalid=True)
+        obj[key] = old
+    work["hardfork"] = "PRAGUE"
+    work["accounts"][0]["code"] = "0xef0100" + "222".zfill(40)
+    work["accounts"].append({"address": "0x222", "code": "0x610222315000"})
+    for mode in ("cold", "warm"):
+        for flag in (None, "--trace", "--trace-profile"):
+            row = run(mode, flag)
+            assert row["success"] and row["gas_used"] == 21105
+
+
 with TemporaryDirectory() as tmp:
     root = Path(tmp)
+    admission(root)
+    steps, p = check(root, "00" * 49153)
+    assert p["success"] and p["tier0_ops"] == len(steps) == 1
     steps, p = check(root, "60026003015f5260205ff3")
     assert steps[0]["gas"] == 979000 and steps[0]["stack"] == []
     assert steps[2]["stack"] == ["0x2", "0x3"] and steps[2]["pc"] == 4
@@ -76,25 +149,43 @@ with TemporaryDirectory() as tmp:
     _, p = check(root, "5f5f5f5f600461fffffa00")
     assert p["precompile_calls"]["0x04"] == 1
     _, p = check(root, "60005b600101806064116002575f5260205ff3")
-    assert p["tier1_ops"] and p["top_fusions"]
+    if not TIER0:
+        assert p["tier1_ops"] and p["top_fusions"]
     _, p = check(root, "60015f555f545f5d5f5c00")
     assert all(p[k + "_count"] == 1 for k in ("sstore", "sload", "tstore", "tload"))
     _, p = check(root, "7f80" + "00"*31 + "5f525f5160c01d5f5260205ff3")
     assert p["output_hex"] == "0x" + "ff"*24 + "80" + "00"*7
-    assert ["MLOAD_PUSH_SAR", 1] in p["top_fusions"]
+    if not TIER0:
+        assert ["MLOAD_PUSH_SAR", 1] in p["top_fusions"]
     # A failed block guard still has a logical opcode stream.
     steps, p = check(root, "600101")
     assert len(steps) == 2 and not p["success"]
     steps, p = check(root, "6003600690045f5260205ff3")
     assert int(p["output_hex"], 16) == 0
-    assert ["PUSH_SWAP1_DIV", 1] in p["top_fusions"]
+    if not TIER0:
+        assert ["PUSH_SWAP1_DIV", 1] in p["top_fusions"]
+    _, p = check(root, "6006600290045f900400")
+    if not TIER0:
+        assert ["PUSH_SWAP1_DIV", 2] in p["top_fusions"]
+    # Deploy STOP from four bytes of initcode and STATICCALL the new address.
+    steps, p = check(root, "6360015ff35f526004601c5ff05f5f5f5f8461fffffa00")
+    assert p["success"] and p["create_count"] == p["call_count"] == 1
+    assert sum(s["depth"] == 2 for s in steps) == 4
+    if TIER1:
+        assert p["blocks_compiled"] >= 2
+    elif not TIER0:
+        assert p["tier0_ops"] == 4 and p["blocks_compiled"] == 0
     steps, p = check(root, "60016002808210600b57fe5b00")
-    assert p["success"] and ["DUP_DUP_LT_PUSH_JUMPI", 1] in p["top_fusions"]
+    assert p["success"]
+    if not TIER0:
+        assert ["DUP_DUP_LT_PUSH_JUMPI", 1] in p["top_fusions"]
     steps, p = check(root, "60035f5b60010190600190038091906003575f5260205ff3")
     assert int(p["output_hex"], 16) == 3
-    assert any(name.startswith("SWAP_PUSH_SWAP1_SUB") and n == 3
-               for name, n in p["top_fusions"])
+    if not TIER0:
+        assert any(name.startswith("SWAP_PUSH_SWAP1_SUB") and n == 3
+                   for name, n in p["top_fusions"])
     _, p = check(root, "602a602052601060108101515f5260205ff3")
     assert int(p["output_hex"], 16) == 42
-    assert ["DUP_ADD_MLOAD", 1] in p["top_fusions"]
+    if not TIER0:
+        assert ["DUP_ADD_MLOAD", 1] in p["top_fusions"]
     print("canonical trace and profile checks passed")

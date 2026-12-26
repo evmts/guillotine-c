@@ -1,4 +1,5 @@
 #include "evm.h"
+#include <pthread.h>
 struct Chunk {
   Chunk *next;
   size_t used, size;
@@ -9,6 +10,24 @@ struct Chunk {
 enum { CHUNK = 65536, CLASSES = 12, POOL_LIMIT = 64 << 20 };
 static _Thread_local Chunk *pool[CLASSES];
 static _Thread_local size_t pooled;
+static _Thread_local bool registered;
+static pthread_key_t pool_key;
+static pthread_once_t pool_once = PTHREAD_ONCE_INIT;
+static void free_pool(void *arg) {
+  Chunk **heads = arg;
+  for (int k = 0; k < CLASSES; k++)
+    while (heads[k]) {
+      Chunk *c = heads[k];
+      heads[k] = c->next;
+      free(c);
+    }
+  pooled = 0;
+  registered = false;
+}
+static void init_pool_key(void) {
+  if (pthread_key_create(&pool_key, free_pool))
+    abort();
+}
 static Chunk *chunk(size_t n) {
   size_t size = CHUNK;
   int k = 0;
@@ -53,6 +72,12 @@ void *alloc(Arena *a, size_t n) {
   return p;
 }
 void clear(Arena *a) {
+  if (a->head && !registered) {
+    if (pthread_once(&pool_once, init_pool_key) ||
+        pthread_setspecific(pool_key, pool))
+      abort();
+    registered = true;
+  }
   while (a->head) {
     Chunk *c = a->head;
     a->head = c->next;

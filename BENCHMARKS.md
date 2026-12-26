@@ -114,8 +114,9 @@ Release builds use `-O3 -march=native -flto=thin` and LLD 19.
 
 The EEST denominator counts individual Frontier–Osaka post-state cases.
 The adaptive build picks a tier per region by heat. `-DFORCE_TIER1=ON` gives
-every contract a schedule on its first call and compiles each region on its
-first visit. `-DFORCE_TIER0=ON` never leaves the instruction-at-a-time tier.
+code up to 49,152 bytes a schedule on its first call and compiles each region
+on its first visit. Larger inputs run in Tier 0. `-DFORCE_TIER0=ON` never
+leaves the instruction-at-a-time tier.
 Both forced builds add
 `-DCMAKE_C_FLAGS="-fsanitize=undefined -fno-sanitize-recover=all"`.
 Unit checks include 50,000 deterministic division and remainder comparisons
@@ -168,9 +169,10 @@ here because it affects what the numbers mean.
 - **Cold** runs start with no schedule and no heat for any contract. Memory
   is not cold: arena chunks and the EVM stack region stay mapped in the process
   between samples, as Zig's allocator keeps its pages.
-- **Warm** runs keep schedules across samples. After the reference run the
-  runner repeats the transaction three times untimed, so every region the
-  transaction executes has reached the compile threshold before sampling.
+- **Warm** runs keep schedules for initial account code across samples.
+  After the reference run the runner repeats the transaction three times
+  untimed. Initcode and contracts created during the transaction start fresh
+  each sample. Their Tier 0 work and any compilation count towards the timing.
 - **Code hashes** are computed during world setup, outside the timer. A state
   database stores each account's code hash, so `EXTCODEHASH` is a lookup.
 

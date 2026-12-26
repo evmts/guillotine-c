@@ -35,17 +35,37 @@ U recover(const B *hash, int parity, U r, U s) {
     return 0;
   return keccak(buf + 1, 64) & MASK;
 }
+typedef struct {
+  EC_KEY *key;
+  EC_POINT *point;
+} P256Cache;
+static pthread_key_t p256_key;
+static pthread_once_t p256_once = PTHREAD_ONCE_INIT;
+static void free_p256(void *arg) {
+  P256Cache *cache = arg;
+  EC_POINT_free(cache->point);
+  EC_KEY_free(cache->key);
+  *cache = (P256Cache){0};
+}
+static void init_p256_key(void) {
+  if (pthread_key_create(&p256_key, free_p256))
+    abort();
+}
 // P-256 has cofactor one, so a point with coordinates below the field prime
 // that satisfies the curve equation is a valid public key. That skips the
 // order multiplication EC_KEY_check_key performs. The key object is reused.
 static bool p256(B *p) {
-  static _Thread_local EC_KEY *k;
-  static _Thread_local EC_POINT *q;
-  if (!k) {
-    k = EC_KEY_new_by_curve_name(NID_X9_62_prime256v1);
-    if (!k || !(q = EC_POINT_new(EC_KEY_get0_group(k))))
+  static _Thread_local P256Cache cache;
+  if (!cache.key) {
+    cache.key = EC_KEY_new_by_curve_name(NID_X9_62_prime256v1);
+    if (!cache.key ||
+        !(cache.point = EC_POINT_new(EC_KEY_get0_group(cache.key))) ||
+        pthread_once(&p256_once, init_p256_key) ||
+        pthread_setspecific(p256_key, &cache))
       abort();
   }
+  EC_KEY *k = cache.key;
+  EC_POINT *q = cache.point;
   U prime = hex("ffffffff00000001000000000000000000000000fffffffffffffffffffff"
                 "fff");
   if (load(p + 96, 32) >= prime || load(p + 128, 32) >= prime)

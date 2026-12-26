@@ -335,6 +335,9 @@ void trace_finish(FILE *f, const char *name, const char *mode, Result r,
     fputs("},\"top_opcodes\":", f);
     ranking(f, o, 256);
     fputs(",\"top_fusions\":", f);
+    // Both divisor implementations represent the same opcode sequence.
+    trace.fusions[H_PUSH_SWAP1_DIV] += trace.fusions[H_RIMM_DIV];
+    trace.fusions[H_RIMM_DIV] = 0;
     ranking(f, trace.fusions, H_COUNT);
     fputs(",\"top_trigrams\":", f);
     ranking(f, trace.triples, 1u << 24);

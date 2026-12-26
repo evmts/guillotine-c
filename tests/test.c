@@ -1,11 +1,74 @@
 #include "evm.h"
 #include <assert.h>
-// Checks of which tier ran hold only when the build picks tiers by heat.
-#if defined(FORCE_TIER0) || defined(FORCE_TIER1)
-#define ADAPTIVE(x) (void)0
-#else
-#define ADAPTIVE(x) assert(x)
+static void scheduled(Account *a, bool adaptive) {
+#ifdef FORCE_TIER0
+  adaptive = false;
+#elif defined(FORCE_TIER1)
+  adaptive = true;
 #endif
+  assert((a->schedule != NULL) == adaptive);
+}
+static U nested_hash(void *host, uint64_t number) {
+  World *w = host;
+  assert(number == 0);
+  Result r = invoke(w, (Frame){.self = account(w, 300), .gas = 100}, 300, 241);
+  assert(r.status == 1 && r.gas == 94);
+  return 1;
+}
+static void reentry(void) {
+  World inner = {.fork = Osaka};
+  World outer = {.fork = Osaka, .number = 1, .block_hash = nested_hash,
+                 .host = &inner};
+  Account *a = account(&outer, 300), *b = account(&inner, 300);
+  a->exists = b->exists = true;
+  a->code = decode(&outer.arena, "602a5f40505f5260205ff3");
+  b->code = decode(&inner.arena, "6007600800");
+  for (int i = 0; i <= HOT_VISITS; i++) {
+    Result r = invoke(&outer, (Frame){.self = a, .gas = 100}, 300, 241);
+    assert(r.status == 1 && r.output.n == 32 && load(r.output.p, 32) == 42);
+  }
+  scheduled(b, true);
+  clear(&outer.arena);
+  clear(&inner.arena);
+}
+static void precompile_calls(void) {
+  World w = {.fork = Prague};
+  Account *a = account(&w, 300), *ripemd = account(&w, 3), *id = account(&w, 4);
+  a->exists = ripemd->exists = id->exists = true;
+  // CALL each empty account with zero value, then revert both calls.
+  a->code = decode(&w.arena, "5f5f5f5f5f600361fffff150"
+                             "5f5f5f5f5f600461fffff1505f5ffd");
+  ripemd->exists = false;
+  U expected = state_root(&w);
+  ripemd->exists = true;
+  assert(state_root(&w) != expected);
+  Result r = invoke(&w, (Frame){.self = a, .gas = 100000}, 300, 241);
+  assert(r.status == -1 && ripemd->touched && !id->touched);
+  assert(state_root(&w) == expected);
+  Account *d = account(&w, 301);
+  d->exists = true;
+  d->code = decode(&w.arena, "ef01000000000000000000000000000000000000000004");
+  id->code = decode(&w.arena, "fe");
+  Frame f = {.self = d, .gas = 100, .input = decode(&w.arena, "abcd")};
+  r = invoke(&w, f, 301, 241);
+  assert(r.status == 1 && r.gas == 100 && !r.output.n);
+  f.self = id;
+  r = invoke(&w, f, 4, 241);
+  assert(r.status == 1 && r.gas == 82 && r.output.n == 2 &&
+         load(r.output.p, 2) == 0xabcd);
+  clear(&w.arena);
+}
+static void large_initcode(void) {
+  World w = {.fork = London};
+  Bytes code = SPAN(alloc(&w.arena, 49153), 49153);
+  memset(code.p, 0, code.n);
+  memcpy(code.p, "\x60\x03\x56\x5b", 4);
+  assert(!compile_code(&w.arena, code, w.fork));
+  Frame f = {.self = account(&w, 300), .code = code, .gas = 100};
+  Result r = invoke(&w, f, 300, 240);
+  assert(r.status == 1 && r.gas == 88 && f.self->created);
+  clear(&w.arena);
+}
 static uint64_t random_limb(void) {
   static uint64_t x = 0x71623aefd631859d;
   x ^= x << 13;
@@ -50,6 +113,9 @@ static void divisions(void) {
   }
 }
 int main(void) {
+  reentry();
+  precompile_calls();
+  large_initcode();
   divisions();
   World w = {.fork = Osaka};
   Account *a = account(&w, 300);
@@ -69,7 +135,7 @@ int main(void) {
            r.gas == 66);
   }
   // Code under 512 bytes gets a schedule on its first call.
-  ADAPTIVE(a->schedule);
+  scheduled(a, true);
   // Zero padding makes code start in Tier 0. A schedule needs one call or
   // two taken jumps per 1,024 bytes of code first.
   char padded[8193];
@@ -82,7 +148,7 @@ int main(void) {
   bad->code = decode(&w.arena, padded);
   for (int i = 0; i < 6; i++) {
     assert(!invoke(&w, (Frame){.self = bad, .gas = 100}, 303, 241).status);
-    ADAPTIVE(!bad->schedule == (i < 4));
+    scheduled(bad, i >= 4);
   }
   // Count to 100. The small copy runs in Tier 1. The padded copy starts in
   // Tier 0 and moves to Tier 1 at its sixth jump. Both must agree.
@@ -97,19 +163,19 @@ int main(void) {
   // PUSH1 costs 3, each of 100 loop passes 29, and the return sequence 13,
   // of which 3 pay for the first memory word.
   assert(100000 - first.gas == 3 + 100 * 29 + 13);
-  ADAPTIVE(!cold->schedule);
+  assert(!cold->schedule);
   Result second = invoke(&w, (Frame){.self = cold, .gas = 100000}, 304, 241);
   assert(second.status == 1 && second.gas == first.gas &&
          load(second.output.p, 32) == 100);
-  ADAPTIVE(cold->schedule);
+  scheduled(cold, true);
   // Out of gas fails in Tier 1, in Tier 0, and after the tier switch.
   assert(!invoke(&w, (Frame){.self = loop, .gas = 1000}, 301, 241).status);
   cold->schedule = NULL;
   cold->heat = 0;
   assert(!invoke(&w, (Frame){.self = cold, .gas = 20}, 304, 241).status);
-  ADAPTIVE(!cold->schedule);
+  scheduled(cold, false);
   assert(!invoke(&w, (Frame){.self = cold, .gas = 1000}, 304, 241).status);
-  ADAPTIVE(cold->schedule);
+  scheduled(cold, true);
   // A truncated PUSH reads zero bytes past the end of the code.
   Account *tail = account(&w, 302);
   tail->exists = true;

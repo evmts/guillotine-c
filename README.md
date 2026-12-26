@@ -16,13 +16,16 @@ timings, methodology and Cloudflare jobs.
 
 All commands below run inside Cloudflare via the repository wrapper. The host
 needs the configured cfbox client and access to the project's R2 bundles.
+Using the build cache also requires Python 3 on the host to hash the sources.
 Builds, fixtures, executable files and benchmark workloads stay in Cloudflare.
 
 ```sh
 SAVE_BUILD_CACHE=1 ./scripts/cf_run.sh '
-  cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
   ninja -C build
   ./build/guillotine_c_tests
+  ./build/thread_tests
+  python3 tests/eest.py
+  python3 tests/trace.py
 '
 
 NEED_EEST=1 USE_BUILD_CACHE=1 ./scripts/cf_run.sh '
@@ -34,16 +37,31 @@ NEED_BENCH=1 USE_BUILD_CACHE=1 ./scripts/cf_run.sh '
 '
 ```
 
-Rebuild the cache after source changes. For a focused state-test run, append
+With either cache flag the wrapper configures a clean Ninja build first.
+The cache key covers sources, tests, scripts and `BUILD_CMAKE_ARGS` (default
+`-DCMAKE_BUILD_TYPE=Release`). Set the same options for saving and loading,
+for example `BUILD_CMAKE_ARGS="-DCMAKE_BUILD_TYPE=Release -DFORCE_TIER0=ON"`.
+Before running your command, a restore checks the build files, Ninja commands,
+compiler target, packages and dependency contents against a manifest. Rebuild
+with `SAVE_BUILD_CACHE=1` and no restore after a miss or mismatch. The old
+shared archive is unused. Failed multipart uploads drain active requests and
+leave incomplete parts to the storage service's cleanup policy.
+
+For a focused state-test run, append
 `--filter <substring>` to the EEST command. The runner selects cases by the
 post-state fork, including cases in transition directories. Amsterdam is beyond
-the target range. Each worker validates the transaction signature, applies the
-fork rules, and compares the exception, state root and log hash. Any mismatch,
-file parse error or empty selection fails the run.
+the target range. Each worker checks variant indexes and signed fields against
+the selected JSON transaction, validates the signature, applies the fork rules,
+and compares the exception, state root and log hash. Traversal errors, malformed
+selected fixtures, mismatches and empty selections fail the run.
 
-The default build picks a tier per code region by heat. To run every test in
-one tier, configure a separate build with `-DFORCE_TIER1=ON` (compile each
-region on first use) or `-DFORCE_TIER0=ON` (never compile).
+The default build picks a tier per code region by heat. The mutually exclusive
+options `-DFORCE_TIER1=ON` and `-DFORCE_TIER0=ON` select first-use compilation
+and raw execution respectively. Schedules support at most 49,152 bytes.
+Larger code, including pre-Shanghai initcode, runs in Tier 0 and produces a
+diagnostic in a forced Tier 1 build. Run all three configurations, the conflict
+check, the parent CMake consumer and the cache and uploader regressions with
+`./scripts/cf_run.sh 'bash tests/verify.sh'`.
 
 ```sh
 NEED_EEST=1 ./scripts/cf_run.sh '
@@ -61,6 +79,14 @@ To time an earlier `guillotine-c-bench` binary in the same container, set
 
 Use one trace flag per invocation. Pass a file path or `-` for stdout.
 Both flags bypass benchmark sampling.
+
+Workloads require a name, supported hardfork, accounts array and a transaction
+object with caller, destination (`to`) and unsigned `gas_limit` up to
+`INT64_MAX`. Quantities accept JSON integers and hexadecimal strings. Input
+defaults to empty bytes. A limit below intrinsic gas or the Prague calldata
+floor reports `success=false` without executing any opcodes. Warm sampling
+reuses schedules for initial account code only. Each sample starts initcode
+and dynamically deployed contracts cold.
 
 ```sh
 NEED_BENCH=1 USE_BUILD_CACHE=1 ./scripts/cf_run.sh '
@@ -104,8 +130,8 @@ contains no tracing branches or counters.
   little-endian view, single-limb fast paths, hardware 128-by-64 division,
   prepared reciprocals and normalized long division. Native C reduction
   handles the full 257-bit ADDMOD sum and 512-bit MULMOD product.
-- **State** uses a transaction arena backed by a per-thread chunk pool, one
-  contiguous EVM stack region per thread, reusable memory buffers and
+- **State** uses a transaction arena backed by a per-thread chunk pool, a
+  contiguous EVM stack region per active execution, reusable memory buffers and
   open-addressed storage tables. A 64-entry memo points to stable slots
   containing original, current and transient values plus warmth. Nested
   calls checkpoint state, refunds and the log buffer.
@@ -121,7 +147,11 @@ fresh world per transaction. Supply the block context and a historical block
 hash callback, populate accounts and original storage, then call `invoke`.
 The state-test adapter supplies EEST's synthetic block hashes. Returned byte
 spans live until `clear(&world.arena)`. A world is single-threaded. Independent
-worlds can run concurrently.
+worlds can run concurrently, including synchronous calls from a block hash
+callback. Leave `Frame.stack` null for independent executions. Worker exit
+releases pooled chunks, cached stack mappings and P-256 objects. Callers still
+own their live arenas. A CMake parent can use `add_subdirectory` and link
+against `evm` alone, as in [tests/consumer](tests/consumer).
 
 This project targets the supplied little-endian Linux environment. It uses
 Clang C extensions and depends on the packaged crypto ABIs. The c-kzg bundle
