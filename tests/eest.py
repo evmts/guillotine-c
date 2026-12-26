@@ -13,11 +13,12 @@ vectors = subprocess.run([build / "eest_vectors"], capture_output=True,
 assert "missing: cannot stat" in vectors.stderr
 assert "unreadable: cannot read directory" in vectors.stderr
 raw, sender, state, logs = vectors.stdout.splitlines()
+assert raw.startswith("0x") and bytes.fromhex(raw[2:])
 sender = "0x" + sender[-40:]
 case = {"env": {"currentGasLimit": 100000}, "pre": {sender: {"balance": 1}},
         "transaction": {"sender": sender, "to": "0x111", "nonce": 0,
                         "gasPrice": 0, "data": ["0x"], "value": [1], "gasLimit": [30000]},
-        "post": {"Prague": [{"txbytes": "0x" + raw, "hash": state, "logs": logs,
+        "post": {"Prague": [{"txbytes": raw, "hash": state, "logs": logs,
                              "indexes": {"data": 0, "gas": 0, "value": 0}}]}}
 
 with TemporaryDirectory() as tmp:
