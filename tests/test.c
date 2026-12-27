@@ -112,7 +112,28 @@ static void divisions(void) {
     assert(modular(a.x, y.x, b.x, true) == r.x);
   }
 }
+static void shift_boundaries(void) {
+  // Shift one and return the full word. Use fresh code accounts so that
+  // neither the scheduled program nor its heat survives a change of shift.
+  const char *programs[] = {"600160001b5f5260205ff3", "600160ff1b5f5260205ff3",
+                            "60016101001b5f5260205ff3", "60016101011b5f5260205ff3"};
+  const U expected[] = {1, (U)1 << 255, 0, 0};
+  for (size_t i = 0; i < sizeof(programs) / sizeof(programs[0]); ++i) {
+    World w = {.fork = Osaka};
+    Account *a = account(&w, 305);
+    a->exists = true;
+    a->code = decode(&w.arena, programs[i]);
+    // Two pushes and SHL cost 9, storing and returning the word costs 13.
+    Result r = invoke(&w, (Frame){.self = a, .gas = 22}, 305, 241);
+    assert(r.status == 1 && r.gas == 0 && r.output.n == 32);
+    assert(load(r.output.p, 32) == expected[i]);
+    scheduled(a, true);
+    assert(!invoke(&w, (Frame){.self = a, .gas = 21}, 305, 241).status);
+    clear(&w.arena);
+  }
+}
 int main(void) {
+  shift_boundaries();
   reentry();
   precompile_calls();
   large_initcode();
