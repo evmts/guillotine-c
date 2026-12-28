@@ -72,6 +72,26 @@ def check(folder, code, child=None, *, file=False):
     return steps, profile
 
 
+def check_options():
+    for args, expected in [
+        (["--trace", "-", "--trace-profile", "-"], ["--trace and --trace-profile", "mutually exclusive"]),
+        (["--trace", "-", "--trace", "-"], ["--trace", "only once"]),
+        (["--mode"], ["--mode", "Missing value"]),
+        (["--mode", "--warmup", "1"], ["--mode", "Missing value"]),
+        (["--mode", "cool"], ["--mode", "cool", "cold or warm"]),
+        (["--min-samples", "0"], ["--min-samples", "0"]),
+        (["--max-samples", "2"], ["--min-samples 15", "--max-samples 2"]),
+        (["--target-ms", "2O"], ["--target-ms", "2O"]),
+        (["--trcae", "-"], ["--trcae", "Unknown option"]),
+        (["--trcae"], ["--trcae", "Unknown option"]),
+    ]:
+        p = subprocess.run([BENCH, "--workload", "counter.json", *args],
+                           capture_output=True, text=True)
+        assert p.returncode == 2 and not p.stdout, p
+        assert all(s in p.stderr.splitlines()[0] for s in expected), p.stderr
+        assert "guillotine-c-bench --workload" in p.stderr, p.stderr
+
+
 def admission(folder):
     work = {"name": "admission", "hardfork": "PRAGUE",
             "accounts": [{"address": "0x111", "code": "0x00"}],
@@ -133,6 +153,7 @@ def admission(folder):
 
 with TemporaryDirectory() as tmp:
     root = Path(tmp)
+    check_options()
     admission(root)
     steps, p = check(root, "00" * 49153)
     assert p["success"] and p["tier0_ops"] == len(steps) == 1

@@ -1,6 +1,7 @@
 #include "json.h"
 #include "trace.h"
 #include <errno.h>
+#include <stdarg.h>
 #include <time.h>
 static uint64_t now(void) {
   struct timespec t;
@@ -200,48 +201,71 @@ static int run_trace(FILE *out, J *root, const char *mode, bool cold,
   clear(&cache.arena);
   return rc;
 }
+static int usage(const char *format, ...) {
+  va_list args;
+  va_start(args, format);
+  vfprintf(stderr, format, args);
+  va_end(args);
+  fputs("\nUsage\n  guillotine-c-bench --workload PATH [--engine guillotine-c] "
+        "[--mode cold|warm] [--warmup N] [--min-samples N] [--max-samples N] "
+        "[--target-ms N] [--trace PATH|- | --trace-profile PATH|-]\n", stderr);
+  return 2;
+}
 int main(int argc, char **argv) {
   const char *destination = NULL;
   bool profile = false;
-  const char *path = NULL, *mode = "warm";
+  const char *path = NULL, *mode = "warm", *engine = "guillotine-c";
   long min = 15, max = 200, warm = 20, target = 1500;
   for (int i = 1; i < argc; i += 2) {
-    if (i + 1 >= argc)
-      return 2;
-    char *k = argv[i], *v = argv[i + 1];
+    const char *k = argv[i], *v = argv[i + 1];
+    long *count = NULL;
     if (!strcmp(k, "--workload"))
       path = v;
-    else if (!strcmp(k, "--trace") || !strcmp(k, "--trace-profile")) {
-      if (destination)
-        return 2;
-      destination = v;
-      profile = !strcmp(k, "--trace-profile");
-    } else if (!strcmp(k, "--engine")) {
-      if (strcmp(v, "guillotine-c"))
-        return 2;
-    } else if (!strcmp(k, "--mode"))
+    else if (!strcmp(k, "--engine"))
+      engine = v;
+    else if (!strcmp(k, "--mode"))
       mode = v;
-    else {
+    else if (!strcmp(k, "--trace") || !strcmp(k, "--trace-profile")) {
+      bool want_profile = !strcmp(k, "--trace-profile");
+      if (destination) {
+        if (profile == want_profile)
+          return usage("Specify %s only once", k);
+        return usage("--trace and --trace-profile are mutually exclusive");
+      }
+      destination = v;
+      profile = want_profile;
+    } else if (!strcmp(k, "--warmup"))
+      count = &warm;
+    else if (!strcmp(k, "--min-samples"))
+      count = &min;
+    else if (!strcmp(k, "--max-samples"))
+      count = &max;
+    else if (!strcmp(k, "--target-ms"))
+      count = &target;
+    else
+      return usage("Unknown option '%s'", k);
+    if (!v || !*v || !strncmp(v, "--", 2))
+      return usage("Missing value for %s", k);
+    if (count) {
       char *end;
       errno = 0;
       long x = strtol(v, &end, 10);
-      if (errno || *end || end == v || x < 0 || x > 10000000)
-        return 2;
-      if (!strcmp(k, "--warmup"))
-        warm = x;
-      else if (!strcmp(k, "--min-samples"))
-        min = x;
-      else if (!strcmp(k, "--max-samples"))
-        max = x;
-      else if (!strcmp(k, "--target-ms"))
-        target = x;
-      else
-        return 2;
+      long lower = count == &min || count == &max ? 1 : 0;
+      if (errno || *end || end == v || x < lower || x > 10000000)
+        return usage("Invalid %s '%s', expected an integer from %ld to 10000000",
+                     k, v, lower);
+      *count = x;
     }
   }
   bool cold = !strcmp(mode, "cold");
-  if (!path || (!cold && strcmp(mode, "warm")) || min < 1 || max < min)
-    return 2;
+  if (!path)
+    return usage("Missing required --workload PATH");
+  if (strcmp(engine, "guillotine-c"))
+    return usage("Invalid --engine '%s', expected guillotine-c", engine);
+  if (!cold && strcmp(mode, "warm"))
+    return usage("Invalid --mode '%s', expected cold or warm", mode);
+  if (max < min)
+    return usage("--min-samples %ld exceeds --max-samples %ld", min, max);
   yyjson_doc *doc = yyjson_read_file(path, 0, NULL, NULL);
   if (!doc) {
     fprintf(stderr, "cannot parse workload %s\n", path);
