@@ -38,19 +38,28 @@ NEED_BENCH=1 USE_BUILD_CACHE=1 ./scripts/cf_run.sh '
 ```
 
 If the native or EEST archive is missing, the Cloudflare wrapper downloads
-checksum-verified upstream sources or fixtures. Run the signed load checks
+checksum-verified upstream sources or fixtures. Run the signed load and binary fusion checks
 from the repository root.
 
 ```sh
-./scripts/cf_run.sh 'apt-get install -y python3-z3 && /usr/bin/python3 tests/prove_load_sar.py && python3 tests/check_load_sar.py'
+./scripts/cf_run.sh 'apt-get install -y python3-z3 && /usr/bin/python3 tests/prove_load_sar.py && /usr/bin/python3 tests/prove_fusions.py && python3 tests/check_load_sar.py'
 ```
 
 The solver checks the fused 64-bit shift count and result against a 256-bit
 arithmetic shift. Expect two unsatisfiable counterexample queries and two
-satisfiable controls. The mutation runner rebuilds a temporary copy and requires
-the bytecode tests to reject three faulty variants. The regular unit suite
+satisfiable controls. The binary fusion model compares a separate top-of-stack
+register against sequential stack operations for an arbitrary binary function.
+It checks all four operand arrangements and every live stack position under
+valid height and index assumptions. Expect four unsatisfiable queries and
+two satisfiable controls. These proofs cover the models. The mutation runner
+rebuilds temporary source copies and requires the real interpreter tests to
+reject three signed-load variants and four binary dispatch variants.
+
+The regular unit suite
 checks memory size, gas and all returned bytes against a bit-by-bit reference.
-It also executes each of the 256 opcode bytes on all 15 forks, checking for
+It checks all 19 binary opcodes with 64 inputs across PUSH, DUP, SWAP and
+PUSH/SWAP forms, comparing each returned stack word and testing exact gas
+and one gas short. It also executes each of the 256 opcode bytes on all 15 forks, checking for
 success, revert, or exceptional halt against an independent activation list.
 
 With either cache flag the wrapper configures a clean Ninja build first.
