@@ -6,7 +6,9 @@ return the same gas and output.
 """
 
 import json
+import math
 import os
+import re
 from pathlib import Path
 import statistics
 import subprocess
@@ -19,10 +21,18 @@ def run(binary, engine, path, mode):
             "--warmup", os.getenv("WARMUP", "1"), "--min-samples", samples,
             "--max-samples", samples, "--target-ms", "0"]
     row = json.loads(subprocess.check_output(args))
-    if row["engine"] != engine or row["mode"] != mode or row["status"] != "ok":
-        raise ValueError(row)
-    if engine == "guillotine-c" and row["samples"] != int(samples):
-        raise ValueError("unexpected sample count")
+    count = "sample_count" if engine == "guillotine" else "samples"
+    if (not isinstance(row, dict) or row.get("engine") != engine or row.get("mode") != mode
+            or row.get("status") != "ok" or type(row.get(count)) is not int
+            or row[count] != int(samples) or row[count] <= 0
+            or not isinstance(row.get("workload"), str) or not row["workload"]
+            or type(row.get("success")) is not bool
+            or type(row.get("gas_used")) is not int or row["gas_used"] < 0
+            or not isinstance(row.get("output_hex"), str)
+            or not re.fullmatch(r"0x(?:[a-fA-F0-9]{2})*", row["output_hex"])
+            or type(row.get("median_ns")) not in (int, float)
+            or not 0 < row["median_ns"] < math.inf):
+        raise ValueError(f"invalid {engine} result for {path.name} {mode}: {row}")
     return row
 
 
@@ -47,6 +57,8 @@ def compare(files, mode):
               int(a["median_ns"]), int(b["median_ns"]),
               ",".join(diff) or "PASS",
               int(old["median_ns"]) if old else "", flush=True)
+    if failed:
+        return failed
     print(mode, "median speed ratio", statistics.median(ratios))
     if gains:
         print(mode, "median speedup over baseline", statistics.median(gains))
