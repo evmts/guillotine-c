@@ -333,9 +333,13 @@ static void load_sar_invalid_offsets(void) {
 }
 
 void test_binary_fusions(void);
+void test_branch_fusions(void);
+void test_countdown_fusions(void);
 
 int main(void) {
   test_binary_fusions();
+  test_branch_fusions();
+  test_countdown_fusions();
   opcode_activations();
   load_sar_invalid_offsets();
   load_sar();
