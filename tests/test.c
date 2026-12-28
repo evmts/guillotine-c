@@ -58,6 +58,73 @@ static void precompile_calls(void) {
          load(r.output.p, 2) == 0xabcd);
   clear(&w.arena);
 }
+// Exercise the same vectors directly and through the CALL entry point. An
+// inactive precompile address with no deployed code must retain all its gas.
+static void precompile_vectors(void) {
+  static const struct {
+    int id, fork;
+    Gas cost;
+    const char *input, *expected;
+  } cases[] = {
+#include "precompile_vectors.inc"
+  };
+  for (size_t i = 0; i < sizeof cases / sizeof *cases; i++) {
+    int id = cases[i].id;
+    Gas cost = cases[i].cost;
+    World w = {.fork = cases[i].fork};
+    Account *a = account(&w, id);
+    Bytes input = decode(&w.arena, cases[i].input);
+    Bytes saved = dupbytes(&w.arena, input.p, input.n);
+    Bytes want = decode(&w.arena, cases[i].expected);
+    for (Gas gas = cost - 1; gas <= cost + 1; gas++) {
+      Frame frame = {.self = a, .gas = gas, .input = input};
+      Result direct = precompile(&w, id, input, gas);
+      Result call = invoke(&w, frame, id, 241);
+      Result results[] = {direct, call};
+      for (int j = 0; j < 2; j++) {
+        Result r = results[j];
+        if (gas < cost) {
+          assert(!r.status && !r.gas && !r.output.n);
+        } else {
+          assert(r.status == 1 && r.gas == gas - cost && r.output.n == want.n);
+          assert(!want.n || !memcmp(r.output.p, want.p, want.n));
+        }
+      }
+      assert(!memcmp(input.p, saved.p, input.n));
+    }
+    if (id >= 5) {
+      w.fork = id <= 8 ? Spurious : id == 9 ? Petersburg : id == 10 ? Shanghai
+                         : id <= 17 ? Cancun : Prague;
+      Frame frame = {.self = a, .gas = cost, .input = input};
+      Result r = invoke(&w, frame, id, 241);
+      assert(r.status == 1 && r.gas == cost && !r.output.n);
+    }
+    clear(&w.arena);
+  }
+}
+
+// Every size through 16 words, including zero. Mutating the caller's input
+// after return must leave the arena-owned snapshot unchanged.
+static void identity_lengths(void) {
+  B input[512], snapshot[512];
+  uint32_t seed = 0x404;
+  for (size_t n = 0; n <= sizeof input; n++) {
+    World w = {.fork = Osaka};
+    for (size_t i = 0; i < n; i++) {
+      seed = seed * 1664525u + 1013904223u;
+      snapshot[i] = input[i] = (B)(seed >> 24);
+    }
+    Gas cost = 15 + 3 * (n / 32 + (n % 32 != 0));
+    Result r = precompile(&w, 4, SPAN(input, n), cost);
+    assert(r.status == 1 && r.gas == 0 && r.output.n == n);
+    memset(input, 0, n);
+    assert(!n || !memcmp(r.output.p, snapshot, n));
+    r = precompile(&w, 4, SPAN(input, n), cost - 1);
+    assert(!r.status && !r.gas && !r.output.n);
+    clear(&w.arena);
+  }
+}
+
 static void large_initcode(void) {
   World w = {.fork = London};
   Bytes code = SPAN(alloc(&w.arena, 49153), 49153);
@@ -272,6 +339,8 @@ int main(void) {
   shift_boundaries();
   reentry();
   precompile_calls();
+  precompile_vectors();
+  identity_lengths();
   large_initcode();
   divisions();
   World w = {.fork = Osaka};
