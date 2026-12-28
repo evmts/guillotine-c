@@ -37,6 +37,20 @@ NEED_BENCH=1 USE_BUILD_CACHE=1 ./scripts/cf_run.sh '
 '
 ```
 
+If the native or EEST archive is missing, the Cloudflare wrapper downloads
+checksum-verified upstream sources or fixtures. Run the signed load checks
+from the repository root.
+
+```sh
+./scripts/cf_run.sh 'apt-get install -y python3-z3 && /usr/bin/python3 tests/prove_load_sar.py && python3 tests/check_load_sar.py'
+```
+
+The solver checks the fused 64-bit shift count and result against a 256-bit
+arithmetic shift. Expect two unsatisfiable counterexample queries and two
+satisfiable controls. The mutation runner rebuilds a temporary copy and requires
+the bytecode tests to reject three faulty variants. The regular unit suite
+checks memory size, gas and all returned bytes against a bit-by-bit reference.
+
 With either cache flag the wrapper configures a clean Ninja build first.
 The cache key covers sources, tests, scripts and `BUILD_CMAKE_ARGS` (default
 `-DCMAKE_BUILD_TYPE=Release`). Set the same options for saving and loading,

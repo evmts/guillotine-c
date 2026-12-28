@@ -132,7 +132,70 @@ static void shift_boundaries(void) {
     clear(&w.arena);
   }
 }
+// Exercise MLOAD, PUSHn, SAR both as separate opcodes and as a single
+// scheduled handler. Build the answer bit by bit from calldata, without
+// using native signed shifts, EVM load helpers, or the fused 64-bit shortcut.
+static void check_load_sar(U shift, unsigned width, unsigned offset) {
+  World w = {.fork = Osaka};
+  Account *a = account(&w, 306);
+  a->exists = true;
+  B code[48] = {0x5f, 0x35, 0x5f, 0x52, // MSTORE(0, CALLDATALOAD(0))
+                0x61, offset >> 8, offset, 0x51, 0x5f + width};
+  for (unsigned i = 0; i < width; ++i)
+    code[9 + i] = (B)(shift >> (8 * (width - i - 1)));
+  // Return all memory so that a load that expands by only 8 bytes fails.
+  memcpy(code + 9 + width, "\x1d\x5f\x52\x59\x5f\xf3", 6);
+  a->code = SPAN(code, 15 + width);
+  const unsigned words = 1 + offset / 32 + (offset % 32 != 0);
+  // 10 for input and MSTORE, 12 for PUSH2 MLOAD PUSHn SAR, 9 for output.
+  const Gas gas = 31 + 3 * words + words * words / 512;
+  for (unsigned trial = 0; trial < 8; ++trial) {
+    B input[32], expected[32] = {0};
+    for (unsigned i = 0; i < 32; ++i)
+      input[i] = (B)random_limb();
+    if (offset < 32)
+      input[offset] = (input[offset] & 127) | ((trial & 1) << 7);
+    // Count from the most significant bit. Positions left of the word
+    // repeat its sign, and bytes beyond calldata are zero.
+    for (unsigned i = 0; i < 256; ++i) {
+      unsigned source = shift > i ? 0 : i - (unsigned)shift;
+      unsigned byte = offset + source / 8;
+      if (byte < 32 && (input[byte] & (0x80 >> (source % 8))))
+        expected[i / 8] |= 0x80 >> (i % 8);
+    }
+    Frame f = {.self = a, .gas = gas, .input = SPAN(input, 32)};
+    Result r = invoke(&w, f, 306, 241);
+    assert(r.status == 1 && r.gas == 0 && r.output.n == 32 * words);
+    assert(memcmp(r.output.p, expected, 32) == 0);
+    for (size_t i = 32; i < r.output.n; ++i)
+      assert(!r.output.p[i]);
+    scheduled(a, true);
+    --f.gas;
+    r = invoke(&w, f, 306, 241);
+    assert(!r.status && !r.gas && !r.output.n);
+  }
+  clear(&w.arena);
+}
+
+static void load_sar(void) {
+  for (unsigned shift = 0; shift <= 257; ++shift) {
+    check_load_sar(shift, shift < 256 ? 1 : 2, 0);
+    check_load_sar(shift, 32, 1 + shift % 31);
+  }
+  for (unsigned width = 1; width <= 32; ++width) {
+    check_load_sar(192, width, 1);
+    check_load_sar(255, width, 31);
+    if (width > 1)
+      check_load_sar(((U)1 << (width * 8 - 1)) | 192, width, 7);
+  }
+  check_load_sar(~(U)0, 32, 0);
+  check_load_sar(192, 1, 33);
+  check_load_sar(192, 1, 673); // first quadratic memory charge
+  check_load_sar(192, 1, 4095);
+}
+
 int main(void) {
+  load_sar();
   shift_boundaries();
   reentry();
   precompile_calls();
