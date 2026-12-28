@@ -187,3 +187,15 @@ expects the EEST JSON schema. A passing fixture suite does not establish safety
 for arbitrary untrusted inputs or replace an independent audit.
 
 [MIT license](LICENSE)
+
+## Checking documented behavior
+
+The [unit suite](tests/test.c) checks opcode activation by fork and exercises the [fused instructions](tests/fusion.c). The [trace checks](tests/trace.py) compare execution traces and profiles. The [fixture admission checks](tests/eest.py) do not require the complete state-test corpus. Without a saved build cache, configure the build directory before invoking Ninja.
+
+Run the selected checks in a Cloudflare Container from the repository root.
+
+```sh
+./scripts/cf_run.sh 'cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release && ninja -C build && ./build/guillotine_c_tests && ./build/thread_tests && python3 tests/eest.py && python3 tests/trace.py'
+```
+
+Update this page in the same change as a [linked test](.smithers/doc-tests.json). The [Smithers check](https://github.com/smithersai/action/blob/201f5da6e2334d60b13ad220f33c391a5403cbab/docs/impact.md) on GitHub checks that dependency. Compilation and test execution stay in Cloudflare.

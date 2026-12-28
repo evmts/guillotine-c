@@ -1,0 +1,9 @@
+{
+  "README.md": [
+    "tests/test.c",
+    "tests/fusion.c",
+    "tests/threads.c",
+    "tests/eest.py",
+    "tests/trace.py"
+  ]
+}
