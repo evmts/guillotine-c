@@ -134,6 +134,19 @@ def admission(folder):
         tx["gas_limit"] = bad
         run(invalid=True)
     tx["gas_limit"] = 30000
+    work["block"] = {"coinbase": "0x0"}
+    tx["access_list"] = [{"address": "0x222"}]
+    for obj, key in ((tx, "caller"), (tx, "to"), (work["accounts"][0], "address"),
+                     (tx["access_list"][0], "address"),
+                     (work["block"], "coinbase")):
+        old = obj[key]
+        obj[key] = hex(1 << 160)
+        run(invalid=True)
+        for good in (hex((1 << 160) - 1), "0x" + old[2:].zfill(64)):
+            obj[key] = good
+            assert run()["success"]
+        obj[key] = old
+    del work["block"], tx["access_list"]
     for obj, key, bad in ((work, "accounts", {}), (work, "tx", []),
                           (tx, "to", None), (tx, "caller", None),
                           (tx, "gas_limit", None), (work["accounts"][0], "code", 7)):

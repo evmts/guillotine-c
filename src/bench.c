@@ -17,6 +17,9 @@ static bool optional_number(J *obj, const char *key) {
   J *v = get(obj, key);
   return !v || quantity(v);
 }
+static bool address(J *v) {
+  return quantity(v) && !(num(v) >> 160);
+}
 static bool workload(J *root, Gas *limit) {
   J *tx = get(root, "tx"), *accounts = get(root, "accounts"),
     *b = get(root, "block");
@@ -24,7 +27,7 @@ static bool workload(J *root, Gas *limit) {
   if (!str(get(root, "name")) || !fork ||
       (strcmp(fork, "CANCUN") && strcmp(fork, "OSAKA") && strcmp(fork, "PRAGUE")) ||
       !yyjson_is_obj(tx) || !yyjson_is_arr(accounts) ||
-      !quantity(get(tx, "caller")) || !quantity(get(tx, "to")) ||
+      !address(get(tx, "caller")) || !address(get(tx, "to")) ||
       !quantity(get(tx, "gas_limit")) || !optional_number(tx, "gas_price") ||
       !optional_number(tx, "value") ||
       (get(tx, "input") && !hex_text(get(tx, "input"), SIZE_MAX, true)))
@@ -35,7 +38,8 @@ static bool workload(J *root, Gas *limit) {
   *limit = (Gas)gas;
   if (b && (!yyjson_is_obj(b) || !optional_number(b, "chain_id") ||
             !optional_number(b, "timestamp") || !optional_number(b, "number") ||
-            !optional_number(b, "gas_limit") || !optional_number(b, "coinbase") ||
+            !optional_number(b, "gas_limit") ||
+            (get(b, "coinbase") && !address(get(b, "coinbase"))) ||
             !optional_number(b, "basefee") || !optional_number(b, "prevrandao")))
     return false;
   J *list = get(tx, "access_list");
@@ -43,7 +47,7 @@ static bool workload(J *root, Gas *limit) {
     return false;
   EACH(list, l, entry) {
     J *keys = storage_keys(entry);
-    if (!quantity(get(entry, "address")) || (keys && !yyjson_is_arr(keys)))
+    if (!address(get(entry, "address")) || (keys && !yyjson_is_arr(keys)))
       return false;
     EACH(keys, k, key) {
       if (!quantity(key))
@@ -51,7 +55,7 @@ static bool workload(J *root, Gas *limit) {
     }
   }
   EACH(accounts, i, a) {
-    if (!quantity(get(a, "address")) || !optional_number(a, "nonce") ||
+    if (!address(get(a, "address")) || !optional_number(a, "nonce") ||
         !optional_number(a, "balance") ||
         (get(a, "code") && !hex_text(get(a, "code"), SIZE_MAX, true)))
       return false;
