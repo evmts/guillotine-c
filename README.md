@@ -50,6 +50,8 @@ arithmetic shift. Expect two unsatisfiable counterexample queries and two
 satisfiable controls. The mutation runner rebuilds a temporary copy and requires
 the bytecode tests to reject three faulty variants. The regular unit suite
 checks memory size, gas and all returned bytes against a bit-by-bit reference.
+It also executes each of the 256 opcode bytes on all 15 forks, checking for
+success, revert, or exceptional halt against an independent activation list.
 
 With either cache flag the wrapper configures a clean Ninja build first.
 The cache key covers sources, tests, scripts and `BUILD_CMAKE_ARGS` (default

@@ -194,7 +194,80 @@ static void load_sar(void) {
   check_load_sar(192, 1, 4095);
 }
 
+// Opcode activation by wire byte. Exercise every byte, including reserved
+// ranges, in each fork. Supply enough zero operands for SWAP16, CALL and LOG4.
+static bool active_opcode(int fork, B op) {
+  if (op <= 0x0b || (op >= 0x10 && op <= 0x1a) || op == 0x20 ||
+      (op >= 0x30 && op <= 0x3c) || (op >= 0x40 && op <= 0x45) ||
+      (op >= 0x50 && op <= 0x5b) || (op >= 0x60 && op <= 0xa4) ||
+      (op >= 0xf0 && op <= 0xf3) || op == 0xff)
+    return true;
+  if (op == 0xf4)
+    return fork >= Homestead;
+  if (op == 0x3d || op == 0x3e || op == 0xfa || op == 0xfd)
+    return fork >= Byzantium;
+  if ((op >= 0x1b && op <= 0x1d) || op == 0x3f || op == 0xf5)
+    return fork >= Constantinople;
+  if (op == 0x46 || op == 0x47)
+    return fork >= Istanbul;
+  if (op == 0x48)
+    return fork >= London;
+  if (op == 0x5f)
+    return fork >= Shanghai;
+  if (op == 0x49 || op == 0x4a || (op >= 0x5c && op <= 0x5e))
+    return fork >= Cancun;
+  return op == 0x1e && fork >= Osaka;
+}
+
+static void opcode_activations(void) {
+  for (int fork = Frontier; fork <= Osaka; ++fork) {
+    for (int op = 0; op <= 255; ++op) {
+      World w = {.fork = fork};
+      Account *a = account(&w, 307);
+      a->exists = true;
+      B code[37] = {0};
+      for (int i = 0; i < 17; ++i)
+        code[2 * i] = 0x60;
+      if (op == 0x56)
+        code[33] = 35; // JUMP to the marker after the opcode
+      code[34] = op;
+      code[35] = 0x5b;
+      a->code = SPAN(code, sizeof(code));
+      Result r = invoke(&w, (Frame){.self = a, .gas = 100000}, 307, 241);
+      int want = !active_opcode(fork, op) ? 0 : op == 0xfd ? -1 : 1;
+      if (r.status != want)
+        fprintf(stderr, "fork=%d opcode=0x%02x got=%d want=%d\n", fork, op,
+                r.status, want);
+      assert(r.status == want);
+      assert((r.gas == 0) == (want == 0));
+      assert(!r.output.n);
+      clear(&w.arena);
+    }
+  }
+}
+
+// The fused reader must reject oversized offsets before narrowing the stack word.
+static void load_sar_invalid_offsets(void) {
+  const char *programs[] = {
+      "6401000000005160c01d00",         // 2^32
+      "680100000000000000005160c01d00", // 2^64
+      "63ffffffff5160c01d00",           // maximum offset, unaffordable growth
+  };
+  for (size_t i = 0; i < sizeof(programs) / sizeof(programs[0]); ++i) {
+    World w = {.fork = Osaka};
+    Account *a = account(&w, 308);
+    a->exists = true;
+    a->code = decode(&w.arena, programs[i]);
+    Result r = invoke(&w, (Frame){.self = a, .gas = 100000}, 308, 241);
+    assert(!r.status && !r.gas && !r.output.n);
+    scheduled(a, true);
+    clear(&w.arena);
+  }
+}
+
 int main(void) {
+  opcode_activations();
+  load_sar_invalid_offsets();
   load_sar();
   shift_boundaries();
   reentry();
