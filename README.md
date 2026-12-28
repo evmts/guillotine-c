@@ -190,7 +190,7 @@ for arbitrary untrusted inputs or replace an independent audit.
 
 ## Checking documented behavior
 
-The [unit suite](tests/test.c) checks opcode activation by fork and exercises the [fused instructions](tests/fusion.c). The [trace checks](tests/trace.py) compare execution traces and profiles. The [fixture admission checks](tests/eest.py) do not require the complete state-test corpus. Without a saved build cache, configure the build directory before invoking Ninja.
+The [unit suite](tests/test.c) checks opcode activation by fork and exercises the [fused instructions](tests/fusion.c). The [trace checks](tests/trace.py) compare execution traces and profiles. They also confirm that the benchmark loader rejects a caller, recipient, account, access-list or coinbase address wider than 160 bits and accepts zero-padded addresses. The [fixture admission checks](tests/eest.py) do not require the complete state-test corpus. Without a saved build cache, configure the build directory before invoking Ninja.
 
 Run the selected checks in a Cloudflare Container from the repository root.
 
